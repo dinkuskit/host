@@ -1,6 +1,6 @@
 {
   "name": "@dinkuskit/host",
-  "version": "0.1.0-beta.0",
+  "version": "0.1.0",
   "description": "The store Worker's own code between DinkusKit Commerce, Payments, Ship and Courier on EmDash",
   "license": "MIT",
   "type": "module",
