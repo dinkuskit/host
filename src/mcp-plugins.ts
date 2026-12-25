@@ -15,7 +15,7 @@ export const MCP_PLUGINS = Object.freeze({
   orders: { id: "dinkus-host-orders", displayName: "DinkusKit orders for agents", description: "Lets an agent you approve read order status and items, without customer or payment details. It can't change anything." },
 } as const);
 export type McpArea = keyof typeof MCP_PLUGINS;
-export const MCP_VERSION = "0.1.0-beta.0";
+export const MCP_VERSION = "0.1.0";
 
 /** `plugins: [...dinkusMcp()]`. The tools stay off until the owner turns them on for each plugin in the admin. */
 export function dinkusMcp() {
