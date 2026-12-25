@@ -9,8 +9,8 @@ import { dirname, resolve } from "node:path";
  * provider stand-ins aren't published, so each plugin's source at its own release (package.json dinkuskit.sourcePins) is
  * fetched too, under ignored .artifacts, and never built for those two.
  */
-const root = resolve(import.meta.dirname, "../../../..");
-const { dependencies, dinkuskit: { sourcePins } } = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
+const root = resolve(import.meta.dirname, "../..");
+const { dependencies = {}, devDependencies = {}, dinkuskit: { sourcePins } } = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
 
 function run(command, args, cwd) {
   const done = spawnSync(command, args, { cwd, encoding: "utf8" });
@@ -21,7 +21,7 @@ function run(command, args, cwd) {
 const PUBLISHED = new Map([["commerce", "@dinkuskit/commerce/sandbox"], ["payments", "@dinkuskit/payments/dist/sandbox/plugin.mjs"]]);
 function publishedDir(name) {
   const dir = dirname(createRequire(resolve(root, "package.json")).resolve(PUBLISHED.get(name)));
-  const { version } = JSON.parse(readFileSync(resolve(dir, "../../package.json"), "utf8")), pinned = dependencies[`@dinkuskit/${name}`];
+  const { version } = JSON.parse(readFileSync(resolve(dir, "../../package.json"), "utf8")), pinned = devDependencies[`@dinkuskit/${name}`] ?? dependencies[`@dinkuskit/${name}`];
   // A stale install would prove the host against another release than the one stores run.
   if (version !== pinned) throw new Error(`package.json pins @dinkuskit/${name} ${pinned}, but ${version} is installed. Run \`pnpm install --frozen-lockfile\`.`);
   return dir;
