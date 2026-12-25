@@ -1,13 +1,16 @@
 # @dinkuskit/host
 
-The store Worker's own code between the DinkusKit plugins on an EmDash store. Commerce, Payments and Ship never call
-each other; this package carries every message between them, over private plugin routes that refuse anyone signed in.
+The DinkusKit commerce integration runtime for any EmDash Cloudflare Worker. Commerce, Payments and Ship run in
+isolated sandboxes and never call each other; this package sits in the store Worker between them over private plugin
+routes that refuse signed-in callers, handling live checkout start, payment webhooks, settlement, minute cron
+reconciliation (including `@dinkuskit/courier`), and optional read-only MCP tools.
 
-**Status:** ready to publish, not published yet. The
-[DinkusKit store starter](https://github.com/dinkuskit/template-store) uses it from source
-([how](https://github.com/dinkuskit/template-store/blob/main/docs/implementation/host-checkout.md)). Tested against real
-EmDash 1.8.0 with the npm Commerce and Payments and the pinned Ship, on SQLite and, as the built store, on D1 in local
-workerd. Stripe, Authorize.net and hosted Ship are stand-ins. Not run on a deployed Worker or production D1.
+**Status:** standalone public package (`0.1.0-beta.0` release candidate) used by the
+[DinkusKit store starter](https://github.com/dinkuskit/template-store)
+([architecture](https://github.com/dinkuskit/template-store/blob/main/docs/implementation/host-checkout.md)) and custom
+EmDash storefronts. See [SECURITY.md](SECURITY.md) for proof-key derivation and settlement authority guarantees. Tested
+against real EmDash 1.8.0 with npm `@dinkuskit/commerce` (`0.10.0`), npm `@dinkuskit/payments` (`0.7.0`), and pinned
+`@dinkuskit/ship` (`0.5.0`) on SQLite and local `workerd`.
 
 ## What it works with
 
