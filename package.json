@@ -3,6 +3,18 @@
   "version": "0.1.0",
   "description": "The store Worker's own code between DinkusKit Commerce, Payments, Ship and Courier on EmDash",
   "license": "MIT",
+  "keywords": [
+    "dinkuskit",
+    "emdash",
+    "astro",
+    "cloudflare-workers",
+    "commerce",
+    "ecommerce",
+    "checkout",
+    "payments",
+    "webhooks",
+    "mcp"
+  ],
   "type": "module",
   "homepage": "https://github.com/dinkuskit/host#readme",
   "bugs": {
@@ -38,7 +50,8 @@
   "files": [
     "dist",
     "CHANGELOG.md",
-    "README.md"
+    "README.md",
+    "SECURITY.md"
   ],
   "exports": {
     ".": "./src/index.ts",
@@ -65,7 +78,7 @@
     }
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/rewrite-declarations.mjs",
     "prepack": "case $npm_config_user_agent in pnpm/*) pnpm run build ;; *) echo 'Pack and publish @dinkuskit/host with pnpm: npm would leave its exports pointing into src.' >&2; exit 1 ;; esac",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",

@@ -5,7 +5,13 @@ isolated sandboxes and never call each other; this package sits in the store Wor
 routes that refuse signed-in callers, handling live checkout start, payment webhooks, settlement, minute cron
 reconciliation (including `@dinkuskit/courier`), and optional read-only MCP tools.
 
-**Status:** standalone public package (`0.1.0-beta.0` release candidate) used by the
+```sh
+npm install @dinkuskit/host
+# or
+pnpm add @dinkuskit/host
+```
+
+**Status:** standalone public package used by the
 [DinkusKit store starter](https://github.com/dinkuskit/template-store)
 ([architecture](https://github.com/dinkuskit/template-store/blob/main/docs/implementation/host-checkout.md)) and custom
 EmDash storefronts. See [SECURITY.md](SECURITY.md) for proof-key derivation and settlement authority guarantees. Tested
@@ -41,7 +47,9 @@ export default {
 };
 ```
 
-The Worker needs a cron trigger every minute and `EMDASH_ENCRYPTION_KEY`. There is nothing else to set.
+The Worker needs a cron trigger every minute and `EMDASH_ENCRYPTION_KEY`. There is nothing else to set. In local
+development nothing runs that timer by itself, so `host.health()` warns `timer_stale` there until something calls
+`host.scheduled`; checkout stays open.
 
 | Call | Where |
 | --- | --- |
@@ -75,6 +83,22 @@ Commerce. A payment made on an old page afterwards is found only once the old ac
 checkouts finish before you disconnect.
 
 Start checkouts only through the host. Commerce's own public start route doesn't know whether the store can take payments.
+
+## Mount plugins under their Registry ids
+
+The host calls each plugin by its Registry id, never by its npm or descriptor name. A plugin mounted as
+`dinkus-commerce` is not found, and `host.health()` answers `COMMERCE_MISSING` as if it weren't installed. A plugin
+installed from the Registry has the right id already. When you list one in `astro.config.mjs` yourself, give its
+descriptor the id below, or read it from `PLUGIN_IDS`, which this package exports.
+
+| `PLUGIN_IDS` | Listing | Id | Id under `DINKUS_COMMERCE_PROFILE=beta` |
+| --- | --- | --- | --- |
+| `commerce` | `dinkus-commerce` | `r_gshdrqaldna3r7sn` | `r_fjzjvld3ssb4j63o` |
+| `payments` | `dinkus-payments` | `r_3brsc2on3bu673rn` | `r_sffx6l4z6mpqliki` |
+| `ship` | `dinkus-ship` | `r_ehdlg5cxkb3ffqvr` | `r_nhb4yqdnowdmkxyu` |
+
+An id is `r_` and the first 16 base32 characters of SHA-256 over the publisher's DID, a newline and the listing's slug.
+This is on purpose: a slug alone doesn't say who published a plugin, and the host gives Commerce and Payments its proof key.
 
 ## Rules it keeps
 
@@ -184,7 +208,14 @@ here, on EmDash's endpoint, with nothing added to Commerce.
 
 ## Work on it
 
-`pnpm --filter @dinkuskit/host test` runs the unit and real-store tests. The first run fetches and builds the pinned
-plugins under `.artifacts/host-plugins` (`tests/integration/plugins.mjs`). `pnpm --filter @dinkuskit/host build` writes `dist`, which is
-what a published package would hold; inside this repository the source is used as it is. Pack and publish it with pnpm:
-only pnpm swaps in the entry points under `publishConfig`, so `npm pack` and `npm publish` stop with an error.
+```sh
+pnpm install --frozen-lockfile
+pnpm run typecheck
+pnpm test                 # unit and real-store tests
+pnpm run build            # writes dist
+pnpm run verify:consumer  # packs, installs the tarball outside the repository, imports and type-checks it
+```
+
+The first test run fetches and builds the pinned plugins under `.artifacts/host-plugins`
+(`tests/integration/plugins.mjs`). Pack with `pnpm pack`: only pnpm swaps in the published entry points, so `npm pack`
+stops with an error.

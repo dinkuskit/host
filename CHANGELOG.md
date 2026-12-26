@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Health.** A store without Commerce is told `COMMERCE_MISSING` alone, without `senders_invalid` beside it, and the
+  courier no longer logs `SENDER_NOT_MOUNTED` for it every minute. A mounted Commerce that sends no news is still
+  reported. The `TIMER_STALE` message covers local development too.
+- **Types.** The published declarations import `./*.js`, not `./*.ts` files the package doesn't hold.
+- **Addresses.** `visitorIp` answers null for malformed IPv6 such as `::::` and for IPv4 with leading zeros, and accepts
+  IPv6 that ends in an IPv4 address, such as `::ffff:192.0.2.1`.
+- **Package.** The README has install steps and the Registry ids plugins must be mounted under; `SECURITY.md` ships with
+  the package.
+
 ## 0.1.0 — 2026-12-25
 
 The first version.
