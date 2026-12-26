@@ -55,7 +55,7 @@ const MESSAGES: Record<HostBanner["code"], string> = {
   COMMERCE_INCOMPATIBLE: "Checkout is closed: this version of DinkusKit Commerce doesn't work with the store's code. Update both to matching versions. Payments already taken are still recorded.",
   PROOF_KEY_MISMATCH: "Checkout is closed: Commerce and Payments don't hold the same proof key. Deploy the store again. Payments already taken go to payment review.",
   HOST_CHECK_FAILED: "Checkout is closed: the store could not check its payment setup. It tries again every minute.",
-  TIMER_STALE: "The store's one-minute timer isn't running, so late payments, shipping labels and order emails wait. Check the Worker's cron trigger.",
+  TIMER_STALE: "The store's one-minute timer isn't running, so late payments, shipping labels and order emails wait. On Cloudflare, check the Worker's cron trigger. In local development nothing runs the timer by itself, so this is expected there.",
   SENDERS_INVALID: "Order news has no matching sender, so some order emails may not go out. Update the store's code.",
 };
 
@@ -191,7 +191,8 @@ export async function readHostHealth(runtime: HostRuntime, now = Date.now()): Pr
   const warnings: HostWarning[] = [];
   const last = await new OptionsRepository(runtime.db).get<unknown>(LAST_RUN_OPTION).then((at) => Date.parse(String(at)), () => Number.NaN);
   if (!(now - last < STALE_AFTER_MS)) warnings.push("timer_stale");
-  if (await checkCourierSenders(runtime).then((problems) => problems.length > 0, () => true)) warnings.push("senders_invalid");
+  // Without Commerce nothing sends order news, and COMMERCE_MISSING already says so.
+  if (readiness.code !== "COMMERCE_MISSING" && await checkCourierSenders(runtime).then((problems) => problems.length > 0, () => true)) warnings.push("senders_invalid");
   return {
     ...readiness, warnings,
     banners: [

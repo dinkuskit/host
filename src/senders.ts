@@ -11,5 +11,14 @@ export function courierSenders(): Readonly<Record<string, string>> {
   return Object.freeze({ "dinkus-commerce": PLUGIN_IDS.commerce });
 }
 
+/**
+ * The same map for a store without Commerce. The name stays pinned, so no other plugin can send news as Commerce, but
+ * it isn't listed: the courier logs every listed sender that isn't mounted as an error, every minute.
+ */
+export function unlistedCourierSenders(): Readonly<Record<string, string>> {
+  const unlisted = Object.entries(courierSenders()).map(([name, value]) => [name, { value, enumerable: false }] as const);
+  return Object.freeze(Object.defineProperties({}, Object.fromEntries(unlisted)));
+}
+
 /** What is wrong with the map for the plugins this store has; empty when it is sound. */
 export const checkCourierSenders = (runtime: HostRuntime): Promise<SenderProblem[]> => checkSenders(runtime, { senders: courierSenders() });

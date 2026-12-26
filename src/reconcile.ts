@@ -1,8 +1,8 @@
 import { OptionsRepository } from "emdash";
-import { callPlugin, hasDoors, within, type HostRuntime, type RunWithRuntime } from "./call.ts";
+import { callPlugin, hasDoors, isMounted, within, type HostRuntime, type RunWithRuntime } from "./call.ts";
 import { isRecord, MAX_SYNC } from "./contract.ts";
 import { ensureHostReady, noteRun, siteOrigin } from "./handshake.ts";
-import { courierSenders } from "./senders.ts";
+import { courierSenders, unlistedCourierSenders } from "./senders.ts";
 import { deliverEvents, isEnding, isReleased, readAttempt, reportSession, settleAttempt, type Attempt } from "./settle.ts";
 
 /*
@@ -177,7 +177,10 @@ export function createMinute({ run, emdashScheduled, courierScheduled, settleDea
       if (code && !NO_NEWS.has(code)) console.warn(`[dinkus-host] ${name}: ${code}`);
     };
     const minute = (async () => {
+      // Stays false when the store can't be reached, so a sender that really isn't wired is still reported.
+      let withoutCommerce = false;
       await stage("payments", settleDeadlineMs, async (runtime) => {
+        withoutCommerce = !isMounted(runtime, "commerce");
         await noteRun(runtime).catch(() => {});
         report("payments", await reconcilePayments(runtime, { deadlineMs: settleDeadlineMs }));
       });
@@ -185,7 +188,7 @@ export function createMinute({ run, emdashScheduled, courierScheduled, settleDea
         report("ship", await syncShip(runtime, { poll: Math.floor(at / 60_000) % POLL_EVERY_MINUTES === 0 }));
       });
       try {
-        await courierScheduled({ senders: courierSenders(), withEmDashRuntime: quietly(run) })(controller, env, ctx);
+        await courierScheduled({ senders: withoutCommerce ? unlistedCourierSenders() : courierSenders(), withEmDashRuntime: quietly(run) })(controller, env, ctx);
       } catch {
         console.error("[dinkus-host] the courier failed; the next minute tries again");
       }

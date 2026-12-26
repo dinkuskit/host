@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { readTrustedReturnOrigin, visitorIp } from "../../src/index.ts";
 
@@ -68,6 +69,36 @@ describe("the visitor's IP", () => {
   test("is the one Cloudflare names", () => {
     expect(from({ "cf-connecting-ip": "203.0.113.7" })).toBe("203.0.113.7");
     expect(from({ "cf-connecting-ip": " 2001:db8::1 " })).toBe("2001:db8::1");
+  });
+
+  test.each([
+    "::", "::1", "1::", "2001:db8::1", "2001:DB8::A", "fe80::1", "2001:db8:0:0:0:0:0:1", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::2:3:4:5:6:7:8", "1:2:3::6:7:8",
+    "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "::ffff:192.0.2.1", "::192.0.2.1", "64:ff9b::192.0.2.33", "1:2:3:4:5:6:192.0.2.1", "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255",
+  ])("may be the IPv6 address %s", (ip) => {
+    expect(isIP(ip)).toBe(6);
+    expect(from({ "cf-connecting-ip": ip })).toBe(ip);
+  });
+
+  test.each([
+    ":", ":::", "::::", "1:::2", "2001::1::2", "::1::", ":1", "1:", ":1::", "::1:", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8:9:10", "1:2:3:4::5:6:7:8", "1:2:3:4:5:6:7:8::",
+    "12345::", "::g", "::-1", ":: 1", "[::1]", "::1/64", "::1,::2", "::ffff:256.0.2.1", "::ffff:192.0.2", "::ffff:192.0.2.01", "::192.0.2.1:1", "192.0.2.1::", "192.0.2.1:1::",
+    "1:2:3:4:5:6:7:192.0.2.1", "1:2:3:4:5:192.0.2.1", "::192.0.2.1:192.0.2.1", "01.2.3.4",
+  ])("is never %s, which is no address", (ip) => {
+    expect(isIP(ip)).toBe(0);
+    expect(from({ "cf-connecting-ip": ip })).toBeNull();
+  });
+
+  test("agrees with Node about every short run of address parts", () => {
+    const parts = ["1", "abcd", ":", "::", "192.0.2.1"];
+    let runs = [""], checked = 0;
+    for (let length = 1; length <= 6; length += 1) {
+      runs = runs.flatMap((run) => parts.map((part) => run + part));
+      for (const ip of runs) {
+        checked += 1;
+        if ((visitorIp({ headers: { get: () => ip } } as unknown as Request) !== null) !== (isIP(ip) !== 0)) expect.fail(ip);
+      }
+    }
+    expect(checked).toBe(19_530);
   });
 
   test("is null when absent or malformed, and is never read from another header", () => {

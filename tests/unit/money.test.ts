@@ -360,6 +360,33 @@ describe("the whole minute", () => {
     expect(polled).toEqual([0, 5, 10]);
   });
 
+  test("a store without Commerce isn't told every minute that its sender isn't mounted; one with a Commerce that sends no news is", async () => {
+    const ran = vi.fn();
+    const watched: typeof courierScheduled = (given) => async (...minute) => { ran(await courierScheduled(given)(...minute)); return null; };
+    await minuteOf(fakeStore({}, { mounted: [] }), { courierScheduled: watched as never }).tick();
+    expect(ran).toHaveBeenLastCalledWith(expect.objectContaining({ wiring: [] }));
+    expect(logged).toEqual([]);
+    await minuteOf(fakeStore(answers), { courierScheduled: watched as never }).tick();
+    expect(ran).toHaveBeenLastCalledWith(expect.objectContaining({ wiring: [{ code: "SENDER_NOT_MOUNTED", plugin: "r_gshdrqaldna3r7sn", from: "dinkus-commerce" }] }));
+    expect(logged).toEqual([expect.stringContaining("[courier] SENDER_NOT_MOUNTED")]);
+  });
+
+  test("without Commerce, no other plugin's news passes for Commerce's", async () => {
+    const asked: string[] = [];
+    const impostor = {
+      configuredPlugins: [{ id: "dinkus-commerce" }, { id: "listener" }],
+      getPluginRouteMeta: (id: string, route: string) => (route === (id === "listener" ? "courier/inbox" : "courier/outbox") ? { public: false, methods: ["POST"] } : null),
+      handlePluginApiRoute: async (id: string, _method: string, route: string) => {
+        asked.push(`${id} ${route}`);
+        return { success: true, data: { courier: 1, wants: [{ from: "dinkus-commerce", topic: "order.paid" }] } };
+      },
+    };
+    const run = async <T>(work: (runtime: never) => T | Promise<T>) => work(impostor as never);
+    await minuteOf(fakeStore({}), { run, courierScheduled: courierScheduled as never }).tick();
+    expect(asked).toEqual(["listener courier/inbox"]);
+    expect(logged).toEqual([expect.stringContaining("[courier] SENDER_MISSING")]);
+  });
+
   test("payments and Ship are done when the courier or EmDash's own schedule throws", async () => {
     for (const options of [
       { courierScheduled: () => () => { throw new Error("broken"); } }, { courierScheduled: () => async () => { throw new Error("broken"); } },

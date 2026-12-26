@@ -25,7 +25,21 @@ export function readTrustedReturnOrigin(env: object = process.env): string | nul
   }
 }
 
-const CLIENT_IP = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|[0-9A-Fa-f:]{2,39})$/u;
+const IPV4 = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/u;
+const IPV6_GROUP = /^[0-9A-Fa-f]{1,4}$/u;
+
+/** RFC 4291's text forms, without a zone. Written out because `net.isIP` needs Node. */
+function isIPv6(ip: string): boolean {
+  const sides = ip.split("::");
+  if (sides.length > 2) return false;
+  const groups = sides.flatMap((side) => (side === "" ? [] : side.split(":")));
+  const last = groups.at(-1) ?? "";
+  // The last 32 bits may be written as an IPv4 address, in place of two groups.
+  const tail = ip.endsWith(last) && IPV4.test(last) ? 1 : 0;
+  if (!groups.slice(0, groups.length - tail).every((group) => IPV6_GROUP.test(group))) return false;
+  const size = groups.length + tail;
+  return sides.length === 2 ? size < 8 : size === 8;
+}
 
 /**
  * The visitor's IP from CF-Connecting-IP, or null when absent or malformed. Cloudflare sets that header itself; on
@@ -33,5 +47,5 @@ const CLIENT_IP = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d
  */
 export function visitorIp(request: Request | null): string | null {
   const ip = request?.headers.get("cf-connecting-ip")?.trim() ?? "";
-  return CLIENT_IP.test(ip) && (ip.includes(".") || ip.includes(":")) ? ip : null;
+  return IPV4.test(ip) || isIPv6(ip) ? ip : null;
 }
