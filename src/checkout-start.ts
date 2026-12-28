@@ -1,8 +1,12 @@
-import { callPlugin, type HostRuntime } from "./call.ts";
-import { isRecord, isText, readLock, type CheckoutLock } from "./contract.ts";
-import { ensureHostReady, readPaymentAccount, siteOrigin, type HostReadiness } from "./handshake.ts";
+import { callPlugin, isMounted, withBridgeBudget, type HostRuntime } from "./call.ts";
+import {
+  ACCEPT_UI_DESCRIPTORS, ACCEPT_UI_SCRIPT_URLS, CHECKOUT_ERROR_STATUS, isCheckoutErrorCode,
+  isRecord, isText, readCheckoutBinding, readLock,
+  type AcceptUiDescriptor, type CheckoutBindingInput, type CheckoutErrorCode, type CheckoutLock, type MoneyAmount,
+} from "./contract.ts";
+import { ensureHostReady, readPaymentAccount, readUnlockedCapabilities, siteOrigin, type HostReadiness } from "./handshake.ts";
 import { syncHostProofKey } from "./proof-key.ts";
-import { isEnding, isReleased, readAttempt, reportSession, settleAttempt, type Outcome } from "./settle.ts";
+import { deliverEvents, isEnding, isReleased, readAttempt, reportSession, settleAttempt, type Outcome } from "./settle.ts";
 
 /** The header Commerce reads the shopper's cart key from. */
 const CART_KEY_HEADER = "x-commerce-guest-capability";
@@ -18,18 +22,44 @@ export interface StartCheckoutInput {
   /** Pages of this store the provider sends the shopper back to, without a `#` part. */
   successUrl: string;
   cancelUrl: string;
+  /** Optional bound POST parameters (attemptId, cartVersion, idempotencyKey, displayedTotal). */
+  binding?: CheckoutBindingInput;
   /** When set (for example on a proof/demo storefront), refuse live payment accounts and live locks before provider I/O. */
   requiredMode?: "test";
+}
+
+export interface AcceptUiConfig {
+  apiLoginId: string;
+  clientKey: string;
+  scriptUrl: string;
+}
+
+export interface CheckoutConflict {
+  status: "conflict";
+  httpStatus: 409 | 503;
+  code: CheckoutErrorCode;
+  attemptId: string | null;
+  cartVersion: number | null;
+  earliestVerificationAt?: string;
+  retryAfterSeconds?: number;
+  retryGuidance: string;
 }
 
 export type StartCheckoutResult =
   /** Send the shopper to Stripe's page. */
   | { status: "redirect"; orderId: string; url: string }
   /**
-   * Authorize.net: from the store's own pay page (`payPage`), post `formToken` as the form field `token` to `hostedUrl`.
-   * A full page, never a frame. Start again on every visit to that page.
+   * Authorize.net AcceptUI.js SAQ-A lightbox. Render the allowlisted `acceptUi.scriptUrl` and submit opaqueData
+   * through `submitPayment`.
+   */
+  | { status: "accept_ui"; orderId: string; attemptId: string; mode: "test" | "live"; acceptUi: AcceptUiConfig }
+  /**
+   * Legacy Authorize.net Accept Hosted form (draining pre-upgrade attempts): from the store's own pay page (`payPage`),
+   * post `formToken` as the form field `token` to `hostedUrl`. A full page, never a frame.
    */
   | { status: "form"; orderId: string; payPage: string; hostedUrl: string; formToken: string }
+  /** Closed 409/503 conflict response with deterministic retry guidance. */
+  | CheckoutConflict
   /** Nothing is left to pay: the order was free or is paid. `checkout` is Commerce's projection, when it gave one. */
   | { status: "paid"; orderId: string | null; checkout: unknown }
   /** The checkout ended unpaid and the cart is free again. Show the checkout form; nothing is started for the shopper unasked. */
@@ -43,8 +73,47 @@ export type StartCheckoutResult =
   /** The store can't take payments now. `readiness.code` says why, for the owner. */
   | { status: "closed"; readiness: HostReadiness };
 
-type Settled = Exclude<StartCheckoutResult, { status: "redirect" | "form" | "closed" }>;
+type Settled = Exclude<StartCheckoutResult, { status: "redirect" | "form" | "accept_ui" | "closed" }>;
 type Locked = { lock: CheckoutLock } | { result: Settled };
+
+const RETRY_GUIDANCE: Record<CheckoutErrorCode, string> = {
+  ALREADY_PAID: "Payment was already received. Open the order status page; do not pay again.",
+  ATTEMPT_MISMATCH: "Checkout state changed. Reload the cart and review the current total.",
+  PAYMENT_IN_FLIGHT: "Payment is being checked. Wait and check status; do not pay again.",
+  CANCEL_IN_PROGRESS: "Cancellation is already running. Reload in a moment.",
+  CHECKOUT_FROZEN: "Cart editing is paused while a payment attempt is open. Cancel the open payment first.",
+  PAYMENT_HELD: "This payment attempt cannot be cancelled yet. Check status again after the verification time.",
+  COUPON_WINDOW_TOO_SHORT: "The coupon hold window is too short to start payment. Review the cart without the code.",
+  PROVIDER_UNAVAILABLE: "The payment provider could not be reached. Wait a moment and check status before retrying.",
+};
+
+function conflict(
+  code: CheckoutErrorCode,
+  { attemptId = null, cartVersion = null, earliestVerificationAt, retryAfterSeconds }: {
+    attemptId?: string | null;
+    cartVersion?: number | null;
+    earliestVerificationAt?: string;
+    retryAfterSeconds?: number;
+  } = {},
+): CheckoutConflict {
+  return {
+    status: "conflict",
+    httpStatus: CHECKOUT_ERROR_STATUS[code],
+    code,
+    attemptId,
+    cartVersion,
+    ...(earliestVerificationAt !== undefined ? { earliestVerificationAt } : {}),
+    ...(code === "PROVIDER_UNAVAILABLE" ? { retryAfterSeconds: retryAfterSeconds ?? 5 } : {}),
+    retryGuidance: RETRY_GUIDANCE[code],
+  };
+}
+
+function readAcceptUi(data: Record<string, unknown>, mode: "test" | "live"): AcceptUiConfig | null {
+  const raw = data.acceptUi;
+  if (!isRecord(raw) || !isText(raw.apiLoginId, 200) || !isText(raw.clientKey, 512) || !isText(raw.scriptUrl, 256)) return null;
+  if (raw.scriptUrl !== ACCEPT_UI_SCRIPT_URLS[mode]) return null;
+  return { apiLoginId: raw.apiLoginId, clientKey: raw.clientKey, scriptUrl: raw.scriptUrl };
+}
 
 /** Locks the cart, or gives back the lock it has. */
 async function lockCheckout(runtime: HostRuntime, origin: string, cartKey: string, checkout: Readonly<Record<string, unknown>>): Promise<Locked> {
@@ -56,6 +125,15 @@ async function lockCheckout(runtime: HostRuntime, origin: string, cartKey: strin
   if (ok !== true) {
     // Asked for the checkout under way, Commerce answers this when there is none: it ended, or none was started.
     if (Object.keys(checkout).length === 0 && isRecord(error) && error.code === "INVALID_CART") return { result: { status: "ended", orderId: null } };
+    if (isRecord(error) && isCheckoutErrorCode(error.code)) {
+      return {
+        result: conflict(error.code, {
+          attemptId: isText(error.attemptId, 200) ? error.attemptId : null,
+          cartVersion: typeof error.cartVersion === "number" && Number.isSafeInteger(error.cartVersion) ? error.cartVersion : null,
+          earliestVerificationAt: isText(error.earliestVerificationAt, 64) ? error.earliestVerificationAt : undefined,
+        }),
+      };
+    }
     return isRecord(error) && isText(error.code) && isText(error.message)
       ? { result: { status: "refused", code: error.code, message: error.message } }
       : { result: { status: "pending", orderId: null, code: "UNEXPECTED_ANSWER" } };
@@ -130,40 +208,69 @@ async function unlessPaid<R extends StartCheckoutResult>(runtime: HostRuntime, o
  * lock version travel with it.
  */
 export async function startCheckout(runtime: HostRuntime, input: StartCheckoutInput): Promise<StartCheckoutResult> {
-  const { cartKey, checkout = {}, requiredMode } = input;
-  const readiness = await ensureHostReady(runtime, requiredMode ? { requiredMode } : undefined);
-  const origin = readiness.checkoutOpen ? await siteOrigin(runtime) : null;
-  if (!origin) return { status: "closed", readiness };
-  const successUrl = storeUrl(input.successUrl, origin), cancelUrl = storeUrl(input.cancelUrl, origin);
+  return withBridgeBudget(runtime, async () => {
+    const { cartKey, checkout = {}, requiredMode, binding } = input;
+    if (binding !== undefined && !readCheckoutBinding(binding)) {
+      return conflict("ATTEMPT_MISMATCH");
+    }
+    const readiness = await ensureHostReady(runtime, requiredMode ? { requiredMode } : undefined);
+    const origin = readiness.checkoutOpen ? await siteOrigin(runtime) : null;
+    if (!origin) return { status: "closed", readiness };
+    const successUrl = storeUrl(input.successUrl, origin), cancelUrl = storeUrl(input.cancelUrl, origin);
 
-  const locked = await lockCheckout(runtime, origin, cartKey, checkout);
-  if ("result" in locked) return locked.result;
-  const { lock } = locked, { orderId } = lock;
-  if (requiredMode && lock.mode !== requiredMode) {
-    return { status: "closed", readiness: { state: "incompatible", checkoutOpen: false, code: "LIVE_PAYMENTS_DISALLOWED" } };
-  }
-  const pending = (code: string): StartCheckoutResult => ({ status: "pending", orderId, code });
+    const payload = binding ? { ...checkout, binding } : checkout;
+    const locked = await lockCheckout(runtime, origin, cartKey, payload);
+    if ("result" in locked) return locked.result;
+    const { lock } = locked, { orderId } = lock;
+    if (requiredMode && lock.mode !== requiredMode) {
+      return { status: "closed", readiness: { state: "incompatible", checkoutOpen: false, code: "LIVE_PAYMENTS_DISALLOWED" } };
+    }
+    const pending = (code: string): StartCheckoutResult => ({ status: "pending", orderId, code });
 
-  const answer = await callPlugin(runtime, "payments", "settlement/start", { body: { lock, successUrl, cancelUrl } });
-  if (!answer.ok) return pending(answer.code);
-  const attempt = readAttempt(answer.data);
-  if (!attempt || attempt.orderId !== orderId || attempt.lockVersion !== lock.lockVersion) return pending("UNEXPECTED_ANSWER");
+    const answer = await callPlugin(runtime, "payments", "settlement/start", { body: { lock, successUrl, cancelUrl } });
+    if (!answer.ok) return pending(answer.code);
+    const attempt = readAttempt(answer.data);
+    if (!attempt || attempt.orderId !== orderId || attempt.lockVersion !== lock.lockVersion) return pending("UNEXPECTED_ANSWER");
 
-  if (attempt.outcome === "open") {
-    const told = await reportSession(runtime, attempt, origin), url = "phase" in told ? told.redirectUrl : null;
-    if (!url) return pending("SESSION_NOT_ATTACHED");
-    const { provider, formToken, hostedUrl } = answer.data as Record<string, unknown>;
-    if (provider === "authorize_net" && !(isText(formToken, 65_536) && isText(hostedUrl))) return pending("NO_FORM");
-    return unlessPaid(runtime, origin, cartKey, provider === "authorize_net"
-      ? { status: "form", orderId, payPage: url, hostedUrl: String(hostedUrl), formToken: String(formToken) } : { status: "redirect", orderId, url });
-  }
-  // Payments hands out no proofs here, so money that was taken, in review or not, is fetched and recorded now.
-  if (attempt.outcome === "paid" || attempt.outcome === "review") return afterPayment(runtime, origin, cartKey, lock);
-  if (isEnding(attempt)) {
-    const told = await reportSession(runtime, attempt, origin);
-    return "refused" in told ? pending("ENDING_NOT_RECORDED") : isReleased(told) ? unlessPaid(runtime, origin, cartKey, { status: "ended", orderId }) : afterPayment(runtime, origin, cartKey, lock);
-  }
-  return pending(unsettled(attempt.outcome));
+    if (attempt.outcome === "open") {
+      const told = await reportSession(runtime, attempt, origin), url = "phase" in told ? told.redirectUrl : null;
+      if (!url) return pending("SESSION_NOT_ATTACHED");
+      const data = answer.data as Record<string, unknown>;
+      const { provider, formToken, hostedUrl } = data;
+      if (provider === "authorize_net") {
+        // Option B: AcceptUI.js SAQ-A lightbox when payments returns an allowlisted acceptUi descriptor.
+        if (data.acceptUi !== undefined) {
+          if (!readUnlockedCapabilities(runtime).acceptUiSubmit) return pending("UNSUPPORTED_CAPABILITY");
+          const acceptUi = readAcceptUi(data, lock.mode);
+          if (!acceptUi) return pending("NO_FORM");
+          return unlessPaid(runtime, origin, cartKey, {
+            status: "accept_ui",
+            orderId,
+            attemptId: attempt.attemptId,
+            mode: lock.mode,
+            acceptUi,
+          });
+        }
+        // Legacy Accept Hosted form fallback for draining pre-upgrade attempts.
+        if (!(isText(formToken, 65_536) && isText(hostedUrl))) return pending("NO_FORM");
+        return unlessPaid(runtime, origin, cartKey, {
+          status: "form",
+          orderId,
+          payPage: url,
+          hostedUrl: String(hostedUrl),
+          formToken: String(formToken),
+        });
+      }
+      return unlessPaid(runtime, origin, cartKey, { status: "redirect", orderId, url });
+    }
+    // Payments hands out no proofs here, so money that was taken, in review or not, is fetched and recorded now.
+    if (attempt.outcome === "paid" || attempt.outcome === "review") return afterPayment(runtime, origin, cartKey, lock);
+    if (isEnding(attempt)) {
+      const told = await reportSession(runtime, attempt, origin);
+      return "refused" in told ? pending("ENDING_NOT_RECORDED") : isReleased(told) ? unlessPaid(runtime, origin, cartKey, { status: "ended", orderId }) : afterPayment(runtime, origin, cartKey, lock);
+    }
+    return pending(unsettled(attempt.outcome));
+  });
 }
 
 /** Never a redirect: someone who came back is asked before they leave again. */
@@ -174,9 +281,256 @@ export type SettleCheckoutResult = Settled;
  * nothing and works while new checkouts are closed. `pending` means show "we're confirming your payment".
  */
 export async function settleCheckout(runtime: HostRuntime, { cartKey }: Pick<StartCheckoutInput, "cartKey">): Promise<SettleCheckoutResult> {
-  const origin = await siteOrigin(runtime);
-  if (!origin) return { status: "pending", orderId: null, code: "SITE_URL_MISSING" };
-  await syncHostProofKey(runtime).catch(() => null);
-  const locked = await lockCheckout(runtime, origin, cartKey, {});
-  return "lock" in locked ? afterPayment(runtime, origin, cartKey, locked.lock) : locked.result;
+  return withBridgeBudget(runtime, async () => {
+    const origin = await siteOrigin(runtime);
+    if (!origin) return { status: "pending", orderId: null, code: "SITE_URL_MISSING" };
+    await syncHostProofKey(runtime).catch(() => null);
+    const locked = await lockCheckout(runtime, origin, cartKey, {});
+    return "lock" in locked ? afterPayment(runtime, origin, cartKey, locked.lock) : locked.result;
+  });
+}
+
+export interface HoldOperationInput {
+  orderId: string;
+  attemptId: string;
+  operationKey: string;
+  couponRef?: string;
+  inventoryRef?: string;
+}
+export interface HoldOperationResult {
+  ok: boolean;
+  coupons: "skipped" | "ok" | "failed";
+  inventory: "skipped" | "ok" | "failed";
+  code: string | null;
+}
+
+/** Pins exact coupon and inventory holds before payment issuance (idempotent by `operationKey`). */
+export async function pinHolds(runtime: HostRuntime, input: HoldOperationInput): Promise<HoldOperationResult> {
+  const result: HoldOperationResult = { ok: true, coupons: "skipped", inventory: "skipped", code: null };
+  const caps = readUnlockedCapabilities(runtime);
+  if (input.couponRef && isMounted(runtime, "coupons")) {
+    if (!caps.couponHolds) return { ...result, ok: false, coupons: "failed", code: "UNSUPPORTED_CAPABILITY" };
+    const answer = await callPlugin(runtime, "coupons", "holds/pin", {
+      body: { orderId: input.orderId, attemptId: input.attemptId, operationKey: input.operationKey, holdRef: input.couponRef },
+    });
+    if (!answer.ok) return { ...result, ok: false, coupons: "failed", code: answer.code };
+    result.coupons = "ok";
+  }
+  if (input.inventoryRef && isMounted(runtime, "inventory")) {
+    if (!caps.inventoryHolds) return { ...result, ok: false, inventory: "failed", code: "UNSUPPORTED_CAPABILITY" };
+    const answer = await callPlugin(runtime, "inventory", "holds/pin", {
+      body: { orderId: input.orderId, attemptId: input.attemptId, operationKey: input.operationKey, holdRef: input.inventoryRef },
+    });
+    if (!answer.ok) return { ...result, ok: false, inventory: "failed", code: answer.code };
+    result.inventory = "ok";
+  }
+  return result;
+}
+
+/**
+ * Releases pinned holds idempotently in deterministic order (coupon then inventory), spending from the reserved
+ * budget phase so release checkpoints remain reachable after work calls finish.
+ */
+export async function releaseHolds(runtime: HostRuntime, input: HoldOperationInput): Promise<HoldOperationResult> {
+  const result: HoldOperationResult = { ok: true, coupons: "skipped", inventory: "skipped", code: null };
+  const caps = readUnlockedCapabilities(runtime);
+  if (input.couponRef && isMounted(runtime, "coupons")) {
+    if (!caps.couponHolds) return { ...result, ok: false, coupons: "failed", code: "UNSUPPORTED_CAPABILITY" };
+    const answer = await callPlugin(runtime, "coupons", "holds/release", {
+      phase: "reserve",
+      body: { orderId: input.orderId, attemptId: input.attemptId, operationKey: input.operationKey, holdRef: input.couponRef },
+    });
+    if (!answer.ok) return { ...result, ok: false, coupons: "failed", code: answer.code };
+    result.coupons = "ok";
+  }
+  if (input.inventoryRef && isMounted(runtime, "inventory")) {
+    if (!caps.inventoryHolds) return { ...result, ok: false, inventory: "failed", code: "UNSUPPORTED_CAPABILITY" };
+    const answer = await callPlugin(runtime, "inventory", "holds/release", {
+      phase: "reserve",
+      body: { orderId: input.orderId, attemptId: input.attemptId, operationKey: input.operationKey, holdRef: input.inventoryRef },
+    });
+    if (!answer.ok) return { ...result, ok: false, inventory: "failed", code: answer.code };
+    result.inventory = "ok";
+  }
+  return result;
+}
+
+export interface CancelCheckoutInput {
+  cartKey: string;
+  attemptId: string;
+  cartVersion: number;
+  idempotencyKey: string;
+  couponRef?: string;
+  inventoryRef?: string;
+}
+export type CancelCheckoutResult =
+  | { status: "released"; orderId: string | null; attemptId: string }
+  | CheckoutConflict;
+
+/**
+ * Cancels an open unpaid attempt under strict binding and capability attestation.
+ * Never releases holds until Payments confirms terminal unpaid evidence.
+ */
+export async function cancelCheckout(runtime: HostRuntime, input: CancelCheckoutInput): Promise<CancelCheckoutResult> {
+  return withBridgeBudget(runtime, async () => {
+    const binding = readCheckoutBinding({
+      expectedAttemptId: input.attemptId,
+      expectedCartVersion: input.cartVersion,
+      idempotencyKey: input.idempotencyKey,
+    });
+    if (!binding || binding.expectedAttemptId === null) return conflict("ATTEMPT_MISMATCH");
+
+    const caps = readUnlockedCapabilities(runtime);
+    if (!caps.cancel ||
+        (input.couponRef && isMounted(runtime, "coupons") && !caps.couponHolds) ||
+        (input.inventoryRef && isMounted(runtime, "inventory") && !caps.inventoryHolds)) {
+      return conflict("PAYMENT_HELD", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+
+    const answer = await callPlugin(runtime, "payments", "settlement/cancel", {
+      body: { attemptId: input.attemptId, idempotencyKey: input.idempotencyKey },
+    });
+    if (!answer.ok) {
+      if (isCheckoutErrorCode(answer.code)) {
+        return conflict(answer.code, { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      }
+      return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+    if (!isRecord(answer.data)) {
+      return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+    const { outcome, earliestVerificationAt, events, orderId: rawOrderId } = answer.data;
+    const orderId = isText(rawOrderId, 200) ? rawOrderId : null;
+    const verifyAt = isText(earliestVerificationAt, 64) ? earliestVerificationAt : undefined;
+
+    if (outcome === "paid-observed" || outcome === "paid") {
+      if (events !== undefined) await deliverEvents(runtime, events);
+      return conflict("ALREADY_PAID", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+    if (outcome === "in_flight") {
+      return conflict("PAYMENT_IN_FLIGHT", { attemptId: input.attemptId, cartVersion: input.cartVersion, earliestVerificationAt: verifyAt });
+    }
+    if (outcome === "held") {
+      return conflict("PAYMENT_HELD", { attemptId: input.attemptId, cartVersion: input.cartVersion, earliestVerificationAt: verifyAt });
+    }
+    if (outcome !== "expired-unpaid" && outcome !== "not-created" && outcome !== "released") {
+      return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+
+    // Terminal unpaid confirmed: release exact holds idempotently by stable operation key using reserved budget.
+    if (input.couponRef || input.inventoryRef) {
+      const released = await releaseHolds(runtime, {
+        orderId: orderId ?? input.attemptId,
+        attemptId: input.attemptId,
+        operationKey: input.idempotencyKey,
+        couponRef: input.couponRef,
+        inventoryRef: input.inventoryRef,
+      });
+      if (!released.ok) {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      }
+    }
+
+    const attempt = readAttempt(answer.data);
+    if (attempt && isEnding(attempt)) {
+      const origin = await siteOrigin(runtime);
+      const told = await reportSession(runtime, attempt, origin);
+      if ("refused" in told) {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      }
+      if (told.phase === "paid") {
+        return conflict("ALREADY_PAID", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      }
+    }
+    return { status: "released", orderId, attemptId: input.attemptId };
+  });
+}
+
+export interface SubmitPaymentInput {
+  cartKey: string;
+  attemptId: string;
+  submissionId: string;
+  cartVersion: number;
+  idempotencyKey: string;
+  displayedTotal: MoneyAmount;
+  opaqueData: { dataDescriptor: AcceptUiDescriptor; dataValue: string };
+}
+export type SubmitPaymentResult =
+  | { status: "declined"; orderId: string | null; attemptId: string; code: "CARD_DECLINED"; message: string }
+  | Exclude<StartCheckoutResult, { status: "redirect" | "form" | "accept_ui" | "closed" }>;
+
+/**
+ * Submits an Authorize.net AcceptUI.js `opaqueData` nonce for an open attempt.
+ * Never logs or echoes `opaqueData.dataValue`, and never blindly retries charges on unclear responses.
+ */
+export async function submitPayment(runtime: HostRuntime, input: SubmitPaymentInput): Promise<SubmitPaymentResult> {
+  return withBridgeBudget(runtime, async () => {
+    const binding = readCheckoutBinding({
+      expectedAttemptId: input.attemptId,
+      expectedCartVersion: input.cartVersion,
+      idempotencyKey: input.idempotencyKey,
+      displayedTotal: input.displayedTotal,
+    }, { requireDisplayedTotal: true });
+    if (!binding || binding.expectedAttemptId === null || !isText(input.submissionId, 200)) {
+      return conflict("ATTEMPT_MISMATCH");
+    }
+    if (!isRecord(input.opaqueData) ||
+        !(ACCEPT_UI_DESCRIPTORS as readonly string[]).includes(input.opaqueData.dataDescriptor) ||
+        !isText(input.opaqueData.dataValue, 8192)) {
+      return conflict("ATTEMPT_MISMATCH", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+
+    const caps = readUnlockedCapabilities(runtime);
+    if (!caps.acceptUiSubmit) {
+      return conflict("PAYMENT_HELD", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+
+    const answer = await callPlugin(runtime, "payments", "settlement/submit", {
+      body: {
+        attemptId: input.attemptId,
+        submissionId: input.submissionId,
+        idempotencyKey: input.idempotencyKey,
+        displayedTotal: input.displayedTotal,
+        opaqueData: {
+          dataDescriptor: input.opaqueData.dataDescriptor,
+          dataValue: input.opaqueData.dataValue,
+        },
+      },
+    });
+    if (!answer.ok) {
+      if (isCheckoutErrorCode(answer.code)) {
+        return conflict(answer.code, { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      }
+      return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+    if (!isRecord(answer.data)) {
+      return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+    const { outcome, orderId: rawOrderId, message, events } = answer.data;
+    const orderId = isText(rawOrderId, 200) ? rawOrderId : null;
+
+    if (outcome === "declined") {
+      return {
+        status: "declined",
+        orderId,
+        attemptId: input.attemptId,
+        code: "CARD_DECLINED",
+        message: isText(message, 400) ? message : "The card was declined. Check your details and try again.",
+      };
+    }
+    if (outcome === "held") {
+      return conflict("PAYMENT_HELD", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+    if (outcome === "in_flight") {
+      return conflict("PAYMENT_IN_FLIGHT", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    }
+    if (outcome === "paid" || outcome === "review") {
+      if (events !== undefined) await deliverEvents(runtime, events);
+      const origin = await siteOrigin(runtime);
+      if (!origin) return { status: "pending", orderId, code: "SITE_URL_MISSING" };
+      const locked = await lockCheckout(runtime, origin, input.cartKey, {});
+      return "lock" in locked ? afterPayment(runtime, origin, input.cartKey, locked.lock) : locked.result;
+    }
+    return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+  });
 }
