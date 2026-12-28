@@ -14,6 +14,7 @@ import { fakeStore } from "./fake.ts";
 const STABLE = {
   commerce: "r_gshdrqaldna3r7sn", payments: "r_3brsc2on3bu673rn", email: "r_u4r5iuhb2q7onxac",
   ship: "r_ehdlg5cxkb3ffqvr", tax: "r_mzfpqg3qrtx5yhul", coupons: "r_7cua2iofljiwi4na",
+  inventory: "r_vtchg6pu25oczbt6",
 };
 const BETA = { ...STABLE, commerce: "r_fjzjvld3ssb4j63o", payments: "r_sffx6l4z6mpqliki", ship: "r_nhb4yqdnowdmkxyu" };
 const STABLE_ONLY = [STABLE.commerce, STABLE.payments, STABLE.ship];

@@ -1,7 +1,7 @@
 import { OptionsRepository } from "emdash";
 import { getPublicOrigin } from "emdash/api/route-utils";
 import { callPlugin, hasDoors, isMounted, type HostRuntime } from "./call.ts";
-import { HOST_CONTRACT, isRecord, isText, PROVIDER_KEYS_SETTING, STORE_ROUTES, type HostBinding, type PaymentAccount } from "./contract.ts";
+import { CAPABILITY_ROUTES, HOST_CONTRACT, isRecord, isText, PROVIDER_KEYS_SETTING, STORE_ROUTES, type HostBinding, type PaymentAccount } from "./contract.ts";
 import { secretSetting, syncHostProofKey } from "./proof-key.ts";
 import { checkCourierSenders } from "./senders.ts";
 
@@ -74,8 +74,12 @@ export async function readPaymentAccount(runtime: Pick<HostRuntime, "db">): Prom
   // A JSON.parse message can quote its input, so the error is dropped.
   try { saved = JSON.parse(setting.value ?? "null"); } catch { /* unreadable */ }
   if (!isRecord(saved)) return { state: "unreadable" };
-  const { provider, mode, ready } = saved;
-  const id = provider === "authorize_net" ? saved.merchantId : saved.accountId;
+  // payments >= 0.8 stores { active, draining }; pre-upgrade rows are flat.
+  const entry = "active" in saved ? saved.active : saved;
+  if (entry === null) return { state: "none" };
+  if (!isRecord(entry)) return { state: "unreadable" };
+  const { provider, mode, ready } = entry;
+  const id = provider === "authorize_net" ? entry.merchantId : entry.accountId;
   if ((provider !== "stripe" && provider !== "authorize_net") || (mode !== "test" && mode !== "live") ||
       typeof id !== "string" || !/^[^\s:]{1,200}$/.test(id)) return { state: "unreadable" };
   return {
@@ -163,7 +167,15 @@ export async function ensureHostReady(runtime: HostRuntime, options?: { required
     const refusal = await askPayments(runtime, saved.revision);
     if (refusal) return refusal;
     const binding: HostBinding = { ...saved.account, storeId: await storeId(runtime) };
-    const answer = await callPlugin(runtime, "commerce", "checkout/host", { body: { contract: HOST_CONTRACT, ...binding } });
+    const commerceCaps = hasDoors(runtime, "commerce", CAPABILITY_ROUTES.commerce)
+      ? readCommerceCapabilities(runtime)
+      : undefined;
+    let answer = await callPlugin(runtime, "commerce", "checkout/host", {
+      body: commerceCaps ? { contract: HOST_CONTRACT, ...binding, capabilities: commerceCaps } : { contract: HOST_CONTRACT, ...binding },
+    });
+    if (commerceCaps && !answer.ok && answer.code === "BAD_HOST_BINDING") {
+      answer = await callPlugin(runtime, "commerce", "checkout/host", { body: { contract: HOST_CONTRACT, ...binding } });
+    }
     if (!answer.ok || !isRecord(answer.data) || answer.data.contract !== HOST_CONTRACT || answer.data.ready !== true) {
       return closed("incompatible", "COMMERCE_INCOMPATIBLE");
     }
@@ -184,6 +196,70 @@ export async function noteRun(runtime: Pick<HostRuntime, "db">, now = Date.now()
 const banner = (level: HostBanner["level"], code: HostBanner["code"]): HostBanner => ({ level, code, message: MESSAGES[code] });
 /** When the store itself can't be reached. */
 export const healthUnknown = (): HostHealth => ({ ...closed("incompatible", "HOST_CHECK_FAILED"), warnings: [], banners: [banner("error", "HOST_CHECK_FAILED")] });
+
+/** Capability flags sent to Commerce on `POST checkout/host` when `commerce` declares `checkout/cancel`. */
+export interface CommerceCapabilities {
+  paymentsCancel: boolean;
+  pinnedHolds: boolean;
+  boundForms: boolean;
+  acceptUi: boolean;
+}
+
+/** Attested compatibility across commerce, payments, coupons, and inventory for unlocked checkout & AcceptUI.js. */
+export interface UnlockedCapabilities {
+  /** True only when all required doors for every mounted participating plugin are attested. */
+  active: boolean;
+  commerceCancel: boolean;
+  cancel: boolean;
+  acceptUiSubmit: boolean;
+  couponHolds: boolean;
+  inventoryHolds: boolean;
+  missing: string[];
+}
+
+/**
+ * Probes optional capability doors without changing `ensureHostReady`, keeping mixed-version stores safe:
+ * missing `commerce` cancel, `payments` cancel/submit doors, or hold doors on a mounted `coupons`/`inventory` plugin
+ * freeze supersede (`active: false`) while allowing legacy drains to continue.
+ */
+export function readUnlockedCapabilities(runtime: Pick<HostRuntime, "getPluginRouteMeta">): UnlockedCapabilities {
+  const missing: string[] = [];
+  const commerceCancel = hasDoors(runtime, "commerce", CAPABILITY_ROUTES.commerce);
+  if (!commerceCancel) missing.push("commerce:checkout/cancel");
+  const cancel = hasDoors(runtime, "payments", ["settlement/cancel"]);
+  if (!cancel) missing.push("payments:settlement/cancel");
+  const acceptUiSubmit = hasDoors(runtime, "payments", ["settlement/submit"]);
+  if (!acceptUiSubmit) missing.push("payments:settlement/submit");
+
+  const couponsMounted = isMounted(runtime, "coupons");
+  const couponHolds = !couponsMounted || hasDoors(runtime, "coupons", CAPABILITY_ROUTES.coupons);
+  if (couponsMounted && !couponHolds) missing.push("coupons:holds/pin+release");
+
+  const inventoryMounted = isMounted(runtime, "inventory");
+  const inventoryHolds = !inventoryMounted || hasDoors(runtime, "inventory", CAPABILITY_ROUTES.inventory);
+  if (inventoryMounted && !inventoryHolds) missing.push("inventory:holds/pin+release");
+
+  return Object.freeze({
+    active: missing.length === 0,
+    commerceCancel,
+    cancel,
+    acceptUiSubmit,
+    couponHolds,
+    inventoryHolds,
+    missing: Object.freeze(missing) as unknown as string[],
+  });
+}
+
+/** Maps host capability attestation to Commerce's `checkout/host` capability payload. */
+export function readCommerceCapabilities(runtime: Pick<HostRuntime, "getPluginRouteMeta">): CommerceCapabilities {
+  const caps = readUnlockedCapabilities(runtime);
+  return {
+    paymentsCancel: caps.cancel,
+    pinnedHolds: caps.couponHolds && caps.inventoryHolds,
+    boundForms: caps.active,
+    acceptUi: caps.acceptUiSubmit,
+  };
+}
 
 /** Everything the owner should know, for the admin. */
 export async function readHostHealth(runtime: HostRuntime, now = Date.now()): Promise<HostHealth> {
