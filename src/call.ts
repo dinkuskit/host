@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { withEmDashRuntime } from "emdash/middleware";
 import {
   BRIDGE_BUDGET, CAPABILITY_ROUTES, isRecord, PLUGIN_IDS, READ_ROUTES, STORE_ROUTES,
@@ -50,32 +51,30 @@ export type BudgetPhase = "work" | "reserve";
 export interface BridgeBudgetLimits { work: number; reserve: number; total: number }
 export interface BridgeBudgetUsage { used: number; workLimit: number; reserveLimit: number; totalLimit: number }
 
-const budgets = new WeakMap<object, BridgeBudgetUsage>();
+const budgetStore = new AsyncLocalStorage<BridgeBudgetUsage>();
 
-/** Runs `work` with a hard per-route host-bridge call budget (default 27 work + 3 reserve = 30 total). */
+/**
+ * Runs `work` with a hard per-route host-bridge call budget (default 27 work + 3 reserve = 30 total).
+ * Scoped via AsyncLocalStorage so concurrent routes sharing EmDash's per-isolate runtime singleton stay isolated.
+ */
 export async function withBridgeBudget<T>(
-  runtime: HostRuntime,
+  _runtime: HostRuntime,
   work: () => Promise<T>,
   limits: BridgeBudgetLimits = BRIDGE_BUDGET,
 ): Promise<T> {
-  const existing = budgets.get(runtime);
-  if (existing) return work();
-  budgets.set(runtime, { used: 0, workLimit: limits.work, reserveLimit: limits.reserve, totalLimit: limits.total });
-  try {
-    return await work();
-  } finally {
-    budgets.delete(runtime);
-  }
+  if (budgetStore.getStore()) return work();
+  const state: BridgeBudgetUsage = { used: 0, workLimit: limits.work, reserveLimit: limits.reserve, totalLimit: limits.total };
+  return budgetStore.run(state, work);
 }
 
-/** Current call-budget usage for `runtime`, or null when running outside `withBridgeBudget`. */
-export function bridgeUsage(runtime: HostRuntime): BridgeBudgetUsage | null {
-  const state = budgets.get(runtime);
+/** Current call-budget usage for this async route context, or null when running outside `withBridgeBudget`. */
+export function bridgeUsage(_runtime?: HostRuntime): BridgeBudgetUsage | null {
+  const state = budgetStore.getStore();
   return state ? { ...state } : null;
 }
 
-function consumeBudget(runtime: HostRuntime, phase: BudgetPhase): void {
-  const state = budgets.get(runtime);
+function consumeBudget(_runtime: HostRuntime, phase: BudgetPhase): void {
+  const state = budgetStore.getStore();
   if (!state) return;
   const limit = phase === "reserve" ? state.totalLimit : state.workLimit;
   if (state.used >= limit) {

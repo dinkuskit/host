@@ -6,7 +6,7 @@ import {
   type SettleCheckoutResult, type StartCheckoutInput, type StartCheckoutResult,
   type SubmitPaymentInput, type SubmitPaymentResult,
 } from "./checkout-start.ts";
-import { healthUnknown, readHostHealth, readUnlockedCapabilities, type HostHealth, type UnlockedCapabilities } from "./handshake.ts";
+import { healthUnknown, readCommerceCapabilities, readHostHealth, readUnlockedCapabilities, type HostHealth, type UnlockedCapabilities } from "./handshake.ts";
 import { createMinute, type EmDashScheduled, type Minute, type Scheduled } from "./reconcile.ts";
 import { handleWebhook } from "./webhook.ts";
 
@@ -23,12 +23,13 @@ export type {
   HoldOperationInput, HoldOperationResult, SettleCheckoutResult, StartCheckoutInput, StartCheckoutResult,
   SubmitPaymentInput, SubmitPaymentResult,
 } from "./checkout-start.ts";
+export { readCommerceCapabilities };
 export type {
   AcceptUiDescriptor, AllowedPlugin, AllowedRoute, CapabilityPlugin, CapabilityRoute,
-  CheckoutBindingInput, CheckoutErrorCode, MoneyAmount,
+  CheckoutBindingInput, CheckoutErrorCode, CheckoutInstrument, MoneyAmount, PinnedHoldRefs,
 } from "./contract.ts";
 export type { BudgetPhase, BridgeBudgetLimits, BridgeBudgetUsage } from "./call.ts";
-export type { HostBanner, HostCode, HostHealth, HostReadiness, HostState, HostWarning, UnlockedCapabilities } from "./handshake.ts";
+export type { CommerceCapabilities, HostBanner, HostCode, HostHealth, HostReadiness, HostState, HostWarning, UnlockedCapabilities } from "./handshake.ts";
 export type { StoreServiceResolver, StoreServices } from "./services.ts";
 
 export interface StoreHostOptions {
@@ -91,6 +92,7 @@ export function createStoreHost({ emdashScheduled, withEmDashRuntime: run = emda
       .catch(() => ({ ok: false, coupons: "failed", inventory: "failed", code: "CALL_FAILED" })),
     capabilities: () => run((runtime) => Promise.resolve(readUnlockedCapabilities(runtime))).catch(() => ({
       active: false,
+      commerceCancel: false,
       cancel: false,
       acceptUiSubmit: false,
       couponHolds: false,

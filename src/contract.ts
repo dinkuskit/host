@@ -77,6 +77,7 @@ export type StoreRoute<P extends StorePlugin = StorePlugin> = (typeof STORE_ROUT
  * Checked via capability attestation rather than `STORE_ROUTES` so pre-upgrade plugin releases stay compatible.
  */
 export const CAPABILITY_ROUTES = Object.freeze({
+  commerce: Object.freeze(["checkout/cancel"] as const),
   payments: Object.freeze(["settlement/cancel", "settlement/submit"] as const),
   coupons: Object.freeze(["holds/pin", "holds/release"] as const),
   inventory: Object.freeze(["holds/pin", "holds/release"] as const),
@@ -142,15 +143,23 @@ export function pickCheckoutError(codes: readonly CheckoutErrorCode[]): Checkout
 }
 
 /** Bound POST parameters required on start, continue, and cancel under unlocked checkout. */
+export type CheckoutInstrument = "stripe" | "accept_ui" | "accept_hosted";
+export interface PinnedHoldRefs {
+  couponRef?: string;
+  stockRef?: string;
+}
 export interface MoneyAmount {
   currency: string;
   minor: string;
 }
 export interface CheckoutBindingInput {
   expectedAttemptId: string | null;
-  expectedCartVersion: number;
+  expectedCartVersion: string | null;
   idempotencyKey: string;
-  displayedTotal?: MoneyAmount;
+  displayedTotal?: string;
+  instrument?: CheckoutInstrument;
+  couponDeadlineAt?: number;
+  pinnedHolds?: PinnedHoldRefs;
 }
 
 export function isMoneyAmount(value: unknown): value is MoneyAmount {
@@ -158,23 +167,42 @@ export function isMoneyAmount(value: unknown): value is MoneyAmount {
     isText(value.minor, 18) && /^\d{1,18}$/.test(value.minor);
 }
 
+const INSTRUMENTS = new Set<unknown>(["stripe", "accept_ui", "accept_hosted"] satisfies CheckoutInstrument[]);
+
 /** Validates a bound checkout POST payload strictly; returns null on any missing or malformed field. */
 export function readCheckoutBinding(value: unknown, { requireDisplayedTotal = false } = {}): CheckoutBindingInput | null {
   if (!isRecord(value)) return null;
-  const { expectedAttemptId, expectedCartVersion, idempotencyKey, displayedTotal } = value;
+  const { expectedAttemptId, expectedCartVersion, idempotencyKey, displayedTotal, instrument, couponDeadlineAt, pinnedHolds } = value;
   if (expectedAttemptId !== null && !isText(expectedAttemptId, 200)) return null;
-  if (typeof expectedCartVersion !== "number" || !Number.isSafeInteger(expectedCartVersion) || expectedCartVersion < 0) return null;
+  if (expectedCartVersion !== null && !isText(expectedCartVersion, 200)) return null;
   if (!isText(idempotencyKey, 200)) return null;
   if (displayedTotal !== undefined) {
-    if (!isMoneyAmount(displayedTotal)) return null;
+    if (!isText(displayedTotal, 64)) return null;
   } else if (requireDisplayedTotal) {
     return null;
+  }
+  if (instrument !== undefined && !INSTRUMENTS.has(instrument)) return null;
+  if (couponDeadlineAt !== undefined && (typeof couponDeadlineAt !== "number" || !Number.isSafeInteger(couponDeadlineAt) || couponDeadlineAt < 0)) {
+    return null;
+  }
+  let normalizedHolds: PinnedHoldRefs | undefined;
+  if (pinnedHolds !== undefined) {
+    if (!isRecord(pinnedHolds)) return null;
+    if (pinnedHolds.couponRef !== undefined && !isText(pinnedHolds.couponRef, 200)) return null;
+    if (pinnedHolds.stockRef !== undefined && !isText(pinnedHolds.stockRef, 200)) return null;
+    normalizedHolds = {
+      ...(pinnedHolds.couponRef !== undefined ? { couponRef: pinnedHolds.couponRef } : {}),
+      ...(pinnedHolds.stockRef !== undefined ? { stockRef: pinnedHolds.stockRef } : {}),
+    };
   }
   return {
     expectedAttemptId,
     expectedCartVersion,
     idempotencyKey,
     ...(displayedTotal !== undefined ? { displayedTotal } : {}),
+    ...(instrument !== undefined ? { instrument: instrument as CheckoutInstrument } : {}),
+    ...(couponDeadlineAt !== undefined ? { couponDeadlineAt } : {}),
+    ...(normalizedHolds !== undefined ? { pinnedHolds: normalizedHolds } : {}),
   };
 }
 

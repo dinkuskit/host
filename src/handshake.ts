@@ -163,7 +163,15 @@ export async function ensureHostReady(runtime: HostRuntime, options?: { required
     const refusal = await askPayments(runtime, saved.revision);
     if (refusal) return refusal;
     const binding: HostBinding = { ...saved.account, storeId: await storeId(runtime) };
-    const answer = await callPlugin(runtime, "commerce", "checkout/host", { body: { contract: HOST_CONTRACT, ...binding } });
+    const commerceCaps = hasCapabilityDoors(runtime, "commerce", CAPABILITY_ROUTES.commerce)
+      ? readCommerceCapabilities(runtime)
+      : undefined;
+    let answer = await callPlugin(runtime, "commerce", "checkout/host", {
+      body: commerceCaps ? { contract: HOST_CONTRACT, ...binding, capabilities: commerceCaps } : { contract: HOST_CONTRACT, ...binding },
+    });
+    if (commerceCaps && !answer.ok && answer.code === "BAD_HOST_BINDING") {
+      answer = await callPlugin(runtime, "commerce", "checkout/host", { body: { contract: HOST_CONTRACT, ...binding } });
+    }
     if (!answer.ok || !isRecord(answer.data) || answer.data.contract !== HOST_CONTRACT || answer.data.ready !== true) {
       return closed("incompatible", "COMMERCE_INCOMPATIBLE");
     }
@@ -185,10 +193,19 @@ const banner = (level: HostBanner["level"], code: HostBanner["code"]): HostBanne
 /** When the store itself can't be reached. */
 export const healthUnknown = (): HostHealth => ({ ...closed("incompatible", "HOST_CHECK_FAILED"), warnings: [], banners: [banner("error", "HOST_CHECK_FAILED")] });
 
-/** Attested compatibility across payments, coupons, and inventory for unlocked checkout & AcceptUI.js. */
+/** Capability flags sent to Commerce on `POST checkout/host` when `commerce` declares `checkout/cancel`. */
+export interface CommerceCapabilities {
+  paymentsCancel: boolean;
+  pinnedHolds: boolean;
+  boundForms: boolean;
+  acceptUi: boolean;
+}
+
+/** Attested compatibility across commerce, payments, coupons, and inventory for unlocked checkout & AcceptUI.js. */
 export interface UnlockedCapabilities {
   /** True only when all required doors for every mounted participating plugin are attested. */
   active: boolean;
+  commerceCancel: boolean;
   cancel: boolean;
   acceptUiSubmit: boolean;
   couponHolds: boolean;
@@ -198,11 +215,13 @@ export interface UnlockedCapabilities {
 
 /**
  * Probes optional capability doors without changing `ensureHostReady`, keeping mixed-version stores safe:
- * missing `payments` cancel/submit doors or missing hold doors on a mounted `coupons`/`inventory` plugin freeze
- * supersede (`active: false`) while allowing legacy drains to continue.
+ * missing `commerce` cancel, `payments` cancel/submit doors, or hold doors on a mounted `coupons`/`inventory` plugin
+ * freeze supersede (`active: false`) while allowing legacy drains to continue.
  */
 export function readUnlockedCapabilities(runtime: Pick<HostRuntime, "getPluginRouteMeta">): UnlockedCapabilities {
   const missing: string[] = [];
+  const commerceCancel = hasCapabilityDoors(runtime, "commerce", CAPABILITY_ROUTES.commerce);
+  if (!commerceCancel) missing.push("commerce:checkout/cancel");
   const cancel = hasCapabilityDoors(runtime, "payments", ["settlement/cancel"]);
   if (!cancel) missing.push("payments:settlement/cancel");
   const acceptUiSubmit = hasCapabilityDoors(runtime, "payments", ["settlement/submit"]);
@@ -218,12 +237,24 @@ export function readUnlockedCapabilities(runtime: Pick<HostRuntime, "getPluginRo
 
   return Object.freeze({
     active: missing.length === 0,
+    commerceCancel,
     cancel,
     acceptUiSubmit,
     couponHolds,
     inventoryHolds,
     missing: Object.freeze(missing) as unknown as string[],
   });
+}
+
+/** Maps host capability attestation to Commerce's `checkout/host` capability payload. */
+export function readCommerceCapabilities(runtime: Pick<HostRuntime, "getPluginRouteMeta">): CommerceCapabilities {
+  const caps = readUnlockedCapabilities(runtime);
+  return {
+    paymentsCancel: caps.cancel,
+    pinnedHolds: caps.couponHolds && caps.inventoryHolds,
+    boundForms: caps.active,
+    acceptUi: caps.acceptUiSubmit,
+  };
 }
 
 /** Everything the owner should know, for the admin. */

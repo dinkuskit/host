@@ -2,7 +2,7 @@ import { callPlugin, isMounted, withBridgeBudget, type HostRuntime } from "./cal
 import {
   ACCEPT_UI_DESCRIPTORS, ACCEPT_UI_SCRIPT_URLS, CHECKOUT_ERROR_STATUS, isCheckoutErrorCode,
   isRecord, isText, readCheckoutBinding, readLock,
-  type AcceptUiDescriptor, type CheckoutBindingInput, type CheckoutErrorCode, type CheckoutLock, type MoneyAmount,
+  type AcceptUiDescriptor, type CheckoutBindingInput, type CheckoutErrorCode, type CheckoutLock,
 } from "./contract.ts";
 import { ensureHostReady, readPaymentAccount, readUnlockedCapabilities, siteOrigin, type HostReadiness } from "./handshake.ts";
 import { syncHostProofKey } from "./proof-key.ts";
@@ -39,7 +39,7 @@ export interface CheckoutConflict {
   httpStatus: 409 | 503;
   code: CheckoutErrorCode;
   attemptId: string | null;
-  cartVersion: number | null;
+  cartVersion: string | null;
   earliestVerificationAt?: string;
   retryAfterSeconds?: number;
   retryGuidance: string;
@@ -91,7 +91,7 @@ function conflict(
   code: CheckoutErrorCode,
   { attemptId = null, cartVersion = null, earliestVerificationAt, retryAfterSeconds }: {
     attemptId?: string | null;
-    cartVersion?: number | null;
+    cartVersion?: string | null;
     earliestVerificationAt?: string;
     retryAfterSeconds?: number;
   } = {},
@@ -129,7 +129,7 @@ async function lockCheckout(runtime: HostRuntime, origin: string, cartKey: strin
       return {
         result: conflict(error.code, {
           attemptId: isText(error.attemptId, 200) ? error.attemptId : null,
-          cartVersion: typeof error.cartVersion === "number" && Number.isSafeInteger(error.cartVersion) ? error.cartVersion : null,
+          cartVersion: isText(error.cartVersion, 200) ? error.cartVersion : null,
           earliestVerificationAt: isText(error.earliestVerificationAt, 64) ? error.earliestVerificationAt : undefined,
         }),
       };
@@ -218,7 +218,7 @@ export async function startCheckout(runtime: HostRuntime, input: StartCheckoutIn
     if (!origin) return { status: "closed", readiness };
     const successUrl = storeUrl(input.successUrl, origin), cancelUrl = storeUrl(input.cancelUrl, origin);
 
-    const payload = binding ? { ...checkout, binding } : checkout;
+    const payload = binding ? { ...checkout, ...binding } : checkout;
     const locked = await lockCheckout(runtime, origin, cartKey, payload);
     if ("result" in locked) return locked.result;
     const { lock } = locked, { orderId } = lock;
@@ -358,8 +358,9 @@ export async function releaseHolds(runtime: HostRuntime, input: HoldOperationInp
 export interface CancelCheckoutInput {
   cartKey: string;
   attemptId: string;
-  cartVersion: number;
+  cartVersion: string | null;
   idempotencyKey: string;
+  op?: "begin" | "recover";
   couponRef?: string;
   inventoryRef?: string;
 }
@@ -367,9 +368,30 @@ export type CancelCheckoutResult =
   | { status: "released"; orderId: string | null; attemptId: string }
   | CheckoutConflict;
 
+interface CommerceCancelState {
+  orderId: string | null;
+  attemptId: string;
+  lockVersion: number | null;
+  generation: number | undefined;
+  cartVersion: string | null;
+}
+
+async function reportLifecycleSession(
+  runtime: HostRuntime,
+  body: Record<string, unknown>,
+  phase: "work" | "reserve" = "work",
+): Promise<{ ok: true; phase: string } | { ok: false; code: string }> {
+  const answer = await callPlugin(runtime, "commerce", "checkout/session", { body, phase });
+  if (!answer.ok) return { ok: false, code: answer.code };
+  if (!isRecord(answer.data) || !isText(answer.data.phase)) return { ok: false, code: "UNEXPECTED_ANSWER" };
+  return { ok: true, phase: answer.data.phase };
+}
+
 /**
  * Cancels an open unpaid attempt under strict binding and capability attestation.
- * Never releases holds until Payments confirms terminal unpaid evidence.
+ * When Commerce advertises `checkout/cancel`, CAS-transitions `open -> cancelling` before calling Payments,
+ * checkpoints hold releases (`coupon` then `stock`) with `generation`, and never releases holds until
+ * Payments confirms terminal unpaid evidence.
  */
 export async function cancelCheckout(runtime: HostRuntime, input: CancelCheckoutInput): Promise<CancelCheckoutResult> {
   return withBridgeBudget(runtime, async () => {
@@ -387,62 +409,147 @@ export async function cancelCheckout(runtime: HostRuntime, input: CancelCheckout
       return conflict("PAYMENT_HELD", { attemptId: input.attemptId, cartVersion: input.cartVersion });
     }
 
+    let cancelState: CommerceCancelState = {
+      orderId: null,
+      attemptId: input.attemptId,
+      lockVersion: null,
+      generation: undefined,
+      cartVersion: input.cartVersion,
+    };
+
+    if (caps.commerceCancel) {
+      const origin = await siteOrigin(runtime);
+      if (!origin) return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      const began = await callPlugin(runtime, "commerce", "checkout/cancel", {
+        origin,
+        headers: { origin, "sec-fetch-site": "same-origin", [CART_KEY_HEADER]: input.cartKey },
+        body: {
+          expectedAttemptId: input.attemptId,
+          expectedCartVersion: input.cartVersion,
+          idempotencyKey: input.idempotencyKey,
+          op: input.op ?? "begin",
+        },
+      });
+      if (!began.ok) {
+        if (isCheckoutErrorCode(began.code)) {
+          return conflict(began.code, { attemptId: input.attemptId, cartVersion: input.cartVersion });
+        }
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      }
+      if (!isRecord(began.data)) {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      }
+      if (began.data.ok !== true) {
+        const err = isRecord(began.data.error) ? began.data.error : {};
+        const code = isCheckoutErrorCode(err.code) ? err.code : "PROVIDER_UNAVAILABLE";
+        return conflict(code, {
+          attemptId: isText(err.attemptId, 200) ? err.attemptId : input.attemptId,
+          cartVersion: isText(err.cartVersion, 200) ? err.cartVersion : input.cartVersion,
+          earliestVerificationAt: isText(err.earliestVerificationAt, 64) ? err.earliestVerificationAt : undefined,
+        });
+      }
+      const c = isRecord(began.data.cancel) ? began.data.cancel : {};
+      cancelState = {
+        orderId: isText(c.orderId, 200) ? c.orderId : null,
+        attemptId: isText(c.attemptId, 200) ? c.attemptId : input.attemptId,
+        lockVersion: typeof c.lockVersion === "number" && Number.isSafeInteger(c.lockVersion) ? c.lockVersion : null,
+        generation: typeof c.generation === "number" && Number.isSafeInteger(c.generation) ? c.generation : undefined,
+        cartVersion: isText(c.cartVersion, 200) ? c.cartVersion : input.cartVersion,
+      };
+    }
+
     const answer = await callPlugin(runtime, "payments", "settlement/cancel", {
-      body: { attemptId: input.attemptId, idempotencyKey: input.idempotencyKey },
+      body: { attemptId: cancelState.attemptId, idempotencyKey: input.idempotencyKey },
     });
     if (!answer.ok) {
       if (isCheckoutErrorCode(answer.code)) {
-        return conflict(answer.code, { attemptId: input.attemptId, cartVersion: input.cartVersion });
+        return conflict(answer.code, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
       }
-      return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
     }
     if (!isRecord(answer.data)) {
-      return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
     }
-    const { outcome, earliestVerificationAt, events, orderId: rawOrderId } = answer.data;
-    const orderId = isText(rawOrderId, 200) ? rawOrderId : null;
+    const { outcome, earliestVerificationAt, reason, events, orderId: rawOrderId } = answer.data;
+    const orderId = isText(rawOrderId, 200) ? rawOrderId : cancelState.orderId;
+    const lockVersion = typeof answer.data.lockVersion === "number" && Number.isSafeInteger(answer.data.lockVersion)
+      ? answer.data.lockVersion
+      : cancelState.lockVersion;
     const verifyAt = isText(earliestVerificationAt, 64) ? earliestVerificationAt : undefined;
 
     if (outcome === "paid-observed" || outcome === "paid") {
       if (events !== undefined) await deliverEvents(runtime, events);
-      return conflict("ALREADY_PAID", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
     }
     if (outcome === "in_flight") {
-      return conflict("PAYMENT_IN_FLIGHT", { attemptId: input.attemptId, cartVersion: input.cartVersion, earliestVerificationAt: verifyAt });
+      if (caps.commerceCancel && orderId && lockVersion !== null) {
+        await reportLifecycleSession(runtime, {
+          orderId, lockVersion, outcome: "in_flight",
+          ...(cancelState.generation !== undefined ? { generation: cancelState.generation } : {}),
+        });
+      }
+      return conflict("PAYMENT_IN_FLIGHT", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion, earliestVerificationAt: verifyAt });
     }
     if (outcome === "held") {
-      return conflict("PAYMENT_HELD", { attemptId: input.attemptId, cartVersion: input.cartVersion, earliestVerificationAt: verifyAt });
+      if (caps.commerceCancel && orderId && lockVersion !== null) {
+        await reportLifecycleSession(runtime, {
+          orderId, lockVersion, outcome: "held",
+          ...(verifyAt !== undefined ? { earliestVerificationAt: verifyAt } : {}),
+          ...(isText(reason, 200) ? { reason } : {}),
+          ...(cancelState.generation !== undefined ? { generation: cancelState.generation } : {}),
+        });
+      }
+      return conflict("PAYMENT_HELD", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion, earliestVerificationAt: verifyAt });
     }
     if (outcome !== "expired-unpaid" && outcome !== "not-created" && outcome !== "released") {
-      return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+      return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
     }
 
-    // Terminal unpaid confirmed: release exact holds idempotently by stable operation key using reserved budget.
-    if (input.couponRef || input.inventoryRef) {
-      const released = await releaseHolds(runtime, {
-        orderId: orderId ?? input.attemptId,
-        attemptId: input.attemptId,
-        operationKey: input.idempotencyKey,
-        couponRef: input.couponRef,
-        inventoryRef: input.inventoryRef,
-      });
-      if (!released.ok) {
-        return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
-      }
-    }
-
+    // Record terminal unpaid evidence in Commerce first (moves cancelling -> releasing, or released when no holds remain).
     const attempt = readAttempt(answer.data);
     if (attempt && isEnding(attempt)) {
       const origin = await siteOrigin(runtime);
       const told = await reportSession(runtime, attempt, origin);
       if ("refused" in told) {
-        return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
       }
       if (told.phase === "paid") {
-        return conflict("ALREADY_PAID", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+        return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
       }
     }
-    return { status: "released", orderId, attemptId: input.attemptId };
+
+    // Terminal unpaid confirmed: release exact holds idempotently by stable operation key using reserved budget,
+    // then checkpoint each release in Commerce fenced by `generation`.
+    if (input.couponRef || input.inventoryRef) {
+      const released = await releaseHolds(runtime, {
+        orderId: orderId ?? cancelState.attemptId,
+        attemptId: cancelState.attemptId,
+        operationKey: input.idempotencyKey,
+        couponRef: input.couponRef,
+        inventoryRef: input.inventoryRef,
+      });
+      if (!released.ok) {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+      }
+      if (caps.commerceCancel && orderId && lockVersion !== null && cancelState.generation !== undefined) {
+        if (released.coupons === "ok") {
+          const cp = await reportLifecycleSession(runtime, {
+            orderId, lockVersion, outcome: "release-checkpoint", checkpoint: "coupon", generation: cancelState.generation,
+          });
+          if (!cp.ok) return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+          if (cp.phase === "paid") return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+        }
+        if (released.inventory === "ok") {
+          const cp = await reportLifecycleSession(runtime, {
+            orderId, lockVersion, outcome: "release-checkpoint", checkpoint: "stock", generation: cancelState.generation,
+          });
+          if (!cp.ok) return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+          if (cp.phase === "paid") return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+        }
+      }
+    }
+
+    return { status: "released", orderId, attemptId: cancelState.attemptId };
   });
 }
 
@@ -450,9 +557,9 @@ export interface SubmitPaymentInput {
   cartKey: string;
   attemptId: string;
   submissionId: string;
-  cartVersion: number;
+  cartVersion: string | null;
   idempotencyKey: string;
-  displayedTotal: MoneyAmount;
+  displayedTotal: string;
   opaqueData: { dataDescriptor: AcceptUiDescriptor; dataValue: string };
 }
 export type SubmitPaymentResult =

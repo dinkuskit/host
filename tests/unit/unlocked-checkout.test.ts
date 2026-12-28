@@ -6,7 +6,7 @@ import {
   readCheckoutBinding, STORE_ROUTES, type AllowedPlugin,
 } from "../../src/contract.ts";
 import { cancelCheckout, pinHolds, releaseHolds, startCheckout, submitPayment } from "../../src/checkout-start.ts";
-import { readUnlockedCapabilities } from "../../src/handshake.ts";
+import { ensureHostReady, readCommerceCapabilities, readUnlockedCapabilities } from "../../src/handshake.ts";
 import { createStoreHost } from "../../src/index.ts";
 import { event, options, recorded, type Answers, type Sent } from "./fake.ts";
 
@@ -24,7 +24,7 @@ vi.mock("../../src/proof-key.ts", () => ({
 const SHOP_ORIGIN = "https://shop.example";
 const KEY = "cart_key_demo";
 const RETURN_URLS = { successUrl: "/checkout/success", cancelUrl: "/checkout" };
-const TOTAL = { currency: "USD", minor: "1500" };
+const TOTAL = "1500";
 const BASE_LOCK = {
   storeId: "store_demo",
   provider: "authorize_net",
@@ -101,6 +101,11 @@ function readyStore(extra: Answers = {}, opts: CapabilityStoreOptions = {}) {
   return store;
 }
 
+const defaultCancelOk = () => ({
+  ok: true,
+  cancel: { orderId: "order:1", attemptId: "att_1", lockVersion: 1, generation: 2, cartVersion: "v2" },
+});
+
 beforeEach(() => {
   options.reset();
   options.rows.set("dinkuskit:host:store_id", { value: "store_demo", revision: "r1" });
@@ -110,6 +115,7 @@ describe("contract constants and precedence", () => {
   test("CAPABILITY_ROUTES, ACCEPT_UI allowlists, and BRIDGE_BUDGET are frozen and exact", () => {
     expect(PLUGIN_IDS.inventory).toBe("r_vtchg6pu25oczbt6");
     expect(CAPABILITY_ROUTES).toEqual({
+      commerce: ["checkout/cancel"],
       payments: ["settlement/cancel", "settlement/submit"],
       coupons: ["holds/pin", "holds/release"],
       inventory: ["holds/pin", "holds/release"],
@@ -121,7 +127,8 @@ describe("contract constants and precedence", () => {
     expect(ACCEPT_UI_DESCRIPTORS).toEqual(["COMMON.ACCEPT.INAPP.PAYMENT", "COMMON.APPLE.INAPP.PAYMENT"]);
     expect(BRIDGE_BUDGET).toEqual({ work: 27, reserve: 3, total: 30 });
     for (const item of [
-      CAPABILITY_ROUTES, CAPABILITY_ROUTES.payments, CAPABILITY_ROUTES.coupons, CAPABILITY_ROUTES.inventory,
+      CAPABILITY_ROUTES, CAPABILITY_ROUTES.commerce, CAPABILITY_ROUTES.payments,
+      CAPABILITY_ROUTES.coupons, CAPABILITY_ROUTES.inventory,
       ACCEPT_UI_SCRIPT_URLS, ACCEPT_UI_DESCRIPTORS, BRIDGE_BUDGET, CHECKOUT_ERROR_STATUS, CHECKOUT_ERROR_PRECEDENCE,
     ]) expect(Object.isFrozen(item)).toBe(true);
   });
@@ -142,19 +149,32 @@ describe("contract constants and precedence", () => {
     expect(sent).toEqual([]);
   });
 
-  test("readCheckoutBinding rejects malformed bindings strictly", () => {
-    expect(readCheckoutBinding({ expectedAttemptId: null, expectedCartVersion: 0, idempotencyKey: "k1" })).toEqual({
-      expectedAttemptId: null, expectedCartVersion: 0, idempotencyKey: "k1",
+  test("readCheckoutBinding validates flat binding fields strictly", () => {
+    expect(readCheckoutBinding({ expectedAttemptId: null, expectedCartVersion: null, idempotencyKey: "k1" })).toEqual({
+      expectedAttemptId: null, expectedCartVersion: null, idempotencyKey: "k1",
     });
-    expect(readCheckoutBinding({ expectedAttemptId: "att_1", expectedCartVersion: 2, idempotencyKey: "k2", displayedTotal: TOTAL })).toEqual({
-      expectedAttemptId: "att_1", expectedCartVersion: 2, idempotencyKey: "k2", displayedTotal: TOTAL,
+    expect(readCheckoutBinding({
+      expectedAttemptId: "att_1",
+      expectedCartVersion: "v2",
+      idempotencyKey: "k2",
+      displayedTotal: TOTAL,
+      instrument: "accept_ui",
+      couponDeadlineAt: 1800000000,
+      pinnedHolds: { couponRef: "c_1", stockRef: "s_1" },
+    })).toEqual({
+      expectedAttemptId: "att_1",
+      expectedCartVersion: "v2",
+      idempotencyKey: "k2",
+      displayedTotal: TOTAL,
+      instrument: "accept_ui",
+      couponDeadlineAt: 1800000000,
+      pinnedHolds: { couponRef: "c_1", stockRef: "s_1" },
     });
-    expect(readCheckoutBinding({ expectedCartVersion: 0, idempotencyKey: "k1" })).toBeNull();
-    expect(readCheckoutBinding({ expectedAttemptId: null, expectedCartVersion: -1, idempotencyKey: "k1" })).toBeNull();
-    expect(readCheckoutBinding({ expectedAttemptId: null, expectedCartVersion: 1.5, idempotencyKey: "k1" })).toBeNull();
-    expect(readCheckoutBinding({ expectedAttemptId: "att_1", expectedCartVersion: 1, idempotencyKey: "" })).toBeNull();
-    expect(readCheckoutBinding({ expectedAttemptId: "att_1", expectedCartVersion: 1, idempotencyKey: "k", displayedTotal: { currency: "usd", minor: "100" } })).toBeNull();
-    expect(readCheckoutBinding({ expectedAttemptId: "att_1", expectedCartVersion: 1, idempotencyKey: "k" }, { requireDisplayedTotal: true })).toBeNull();
+    expect(readCheckoutBinding({ expectedCartVersion: "v0", idempotencyKey: "k1" })).toBeNull();
+    expect(readCheckoutBinding({ expectedAttemptId: null, expectedCartVersion: 2, idempotencyKey: "k1" })).toBeNull();
+    expect(readCheckoutBinding({ expectedAttemptId: "att_1", expectedCartVersion: "v1", idempotencyKey: "" })).toBeNull();
+    expect(readCheckoutBinding({ expectedAttemptId: "att_1", expectedCartVersion: "v1", idempotencyKey: "k", instrument: "paypal" })).toBeNull();
+    expect(readCheckoutBinding({ expectedAttemptId: "att_1", expectedCartVersion: "v1", idempotencyKey: "k" }, { requireDisplayedTotal: true })).toBeNull();
   });
 });
 
@@ -182,6 +202,28 @@ describe("host-bridge budget (27 work + 3 reserve = 30 total)", () => {
     expect(sent).toHaveLength(30);
   });
 
+  test("isolates concurrent routes sharing the same EmDash runtime singleton via AsyncLocalStorage", async () => {
+    const { runtime } = capabilityStore({
+      "ship sync": async () => {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        return { ok: true };
+      },
+    });
+    const [a, b] = await Promise.all([
+      withBridgeBudget(runtime, async () => {
+        for (let i = 0; i < 18; i += 1) await callPlugin(runtime, "ship", "sync", { body: { lane: "a", i } });
+        return bridgeUsage(runtime)?.used;
+      }),
+      withBridgeBudget(runtime, async () => {
+        for (let i = 0; i < 18; i += 1) await callPlugin(runtime, "ship", "sync", { body: { lane: "b", i } });
+        return bridgeUsage(runtime)?.used;
+      }),
+    ]);
+    expect(a).toBe(18);
+    expect(b).toBe(18);
+    expect(bridgeUsage(runtime)).toBeNull();
+  });
+
   test("nested withBridgeBudget shares the outer budget counter", async () => {
     const { runtime } = capabilityStore({ "ship sync": () => ({ ok: true }) });
     await withBridgeBudget(runtime, async () => {
@@ -194,22 +236,73 @@ describe("host-bridge budget (27 work + 3 reserve = 30 total)", () => {
   });
 });
 
-describe("capability attestation (D16)", () => {
+describe("capability attestation and checkout/host handshake (D16)", () => {
   test("reports active when all mounted plugins advertise their doors", () => {
     const { runtime } = capabilityStore({});
     expect(readUnlockedCapabilities(runtime)).toEqual({
-      active: true, cancel: true, acceptUiSubmit: true, couponHolds: true, inventoryHolds: true, missing: [],
+      active: true, commerceCancel: true, cancel: true, acceptUiSubmit: true, couponHolds: true, inventoryHolds: true, missing: [],
+    });
+    expect(readCommerceCapabilities(runtime)).toEqual({
+      paymentsCancel: true, pinnedHolds: true, boundForms: true, acceptUi: true,
     });
   });
 
-  test("allows optional unmounted coupons/inventory when payments supports cancel and submit", () => {
+  test("sends capabilities to Commerce checkout/host when checkout/cancel is declared, with legacy fallback on BAD_HOST_BINDING", async () => {
+    const store = readyStore();
+    expect((await ensureHostReady(store.runtime)).checkoutOpen).toBe(true);
+    const hostCall = store.sent.find((s) => s.plugin === "commerce" && s.route === "checkout/host");
+    expect(hostCall?.body).toMatchObject({
+      contract: 1,
+      capabilities: { paymentsCancel: true, pinnedHolds: true, boundForms: true, acceptUi: true },
+    });
+
+    const partial = readyStore({}, { declared: { payments: [...STORE_ROUTES.payments] } });
+    expect((await ensureHostReady(partial.runtime)).checkoutOpen).toBe(true);
+    const partialCall = partial.sent.find((s) => s.plugin === "commerce" && s.route === "checkout/host");
+    expect(partialCall?.body).toMatchObject({
+      capabilities: { paymentsCancel: false, pinnedHolds: true, boundForms: false, acceptUi: false },
+    });
+
+    let calls = 0;
+    const legacy = capabilityStore({
+      "commerce checkout/host": (body: Record<string, unknown>) => {
+        calls += 1;
+        if ("capabilities" in body) throw new Error("ignored");
+        return { contract: 1, ready: true, kid: "v1" };
+      },
+    });
+    const orig = legacy.runtime.handlePluginApiRoute.bind(legacy.runtime);
+    legacy.runtime.handlePluginApiRoute = async (id, method, route, request, user) => {
+      const cloned = request.clone();
+      const plugin = nameOf(id);
+      if (plugin === "payments" && route === "settlement/verify") {
+        return { success: false, error: { code: "ROUTE_ERROR", message: "UNKNOWN_ATTEMPT" } };
+      }
+      if (plugin === "commerce" && route === "checkout/host") {
+        const body = await cloned.json() as Record<string, unknown>;
+        legacy.sent.push({ plugin, route, method, body, headers: Object.fromEntries(request.headers), user });
+        if ("capabilities" in body) {
+          return { success: false, error: { code: "ROUTE_ERROR", message: "BAD_HOST_BINDING" } };
+        }
+        calls += 1;
+        return { success: true, data: { contract: 1, ready: true, kid: "v1" } };
+      }
+      return orig(id, method, route, request, user);
+    };
+    expect((await ensureHostReady(legacy.runtime)).checkoutOpen).toBe(true);
+    expect(calls).toBe(1);
+    expect(legacy.sent.filter((s) => s.route === "checkout/host").map((s) => "capabilities" in (s.body as object))).toEqual([true, false]);
+  });
+
+  test("allows optional unmounted coupons/inventory when commerce and payments support unlocked checkout", () => {
     const { runtime } = capabilityStore({}, { mounted: ["commerce", "payments", "ship"] });
     expect(readUnlockedCapabilities(runtime).active).toBe(true);
   });
 
-  test("flags missing payments and mounted hold doors precisely", () => {
+  test("flags missing commerce, payments, and mounted hold doors precisely", () => {
     const { runtime } = capabilityStore({}, {
       declared: {
+        commerce: [...STORE_ROUTES.commerce],
         payments: [...STORE_ROUTES.payments, "settlement/cancel"],
         coupons: ["holds/pin"],
         inventory: [],
@@ -217,17 +310,23 @@ describe("capability attestation (D16)", () => {
     });
     expect(readUnlockedCapabilities(runtime)).toEqual({
       active: false,
+      commerceCancel: false,
       cancel: true,
       acceptUiSubmit: false,
       couponHolds: false,
       inventoryHolds: false,
-      missing: ["payments:settlement/submit", "coupons:holds/pin+release", "inventory:holds/pin+release"],
+      missing: [
+        "commerce:checkout/cancel",
+        "payments:settlement/submit",
+        "coupons:holds/pin+release",
+        "inventory:holds/pin+release",
+      ],
     });
   });
 });
 
 describe("startCheckout AcceptUI.js, legacy fallback, bindings, and conflicts", () => {
-  test("returns accept_ui when payments returns an allowlisted test scriptUrl", async () => {
+  test("returns accept_ui and forwards flat binding fields to Commerce", async () => {
     const { runtime, sent } = readyStore({
       "payments settlement/start": () => ({
         attemptId: "att_1", orderId: "order:1", lockVersion: 1, outcome: "open", provider: "authorize_net",
@@ -235,7 +334,13 @@ describe("startCheckout AcceptUI.js, legacy fallback, bindings, and conflicts", 
         acceptUi: { apiLoginId: "login_demo", clientKey: "client_demo_public", scriptUrl: ACCEPT_UI_SCRIPT_URLS.test },
       }),
     });
-    const binding = { expectedAttemptId: null, expectedCartVersion: 3, idempotencyKey: "idem_1" };
+    const binding = {
+      expectedAttemptId: null,
+      expectedCartVersion: "v3",
+      idempotencyKey: "idem_1",
+      instrument: "accept_ui" as const,
+      pinnedHolds: { couponRef: "c_1", stockRef: "s_1" },
+    };
     const res = await startCheckout(runtime, { cartKey: KEY, checkout: { reviewToken: "rt_1" }, binding, ...RETURN_URLS });
     expect(res).toEqual({
       status: "accept_ui",
@@ -245,7 +350,7 @@ describe("startCheckout AcceptUI.js, legacy fallback, bindings, and conflicts", 
       acceptUi: { apiLoginId: "login_demo", clientKey: "client_demo_public", scriptUrl: ACCEPT_UI_SCRIPT_URLS.test },
     });
     const lockCall = sent.find((call) => call.plugin === "commerce" && call.route === "checkout/addons/start");
-    expect(lockCall?.body).toEqual({ reviewToken: "rt_1", binding });
+    expect(lockCall?.body).toEqual({ reviewToken: "rt_1", ...binding });
   });
 
   test("refuses foreign or mode-mismatched AcceptUI scriptUrl", async () => {
@@ -291,7 +396,7 @@ describe("startCheckout AcceptUI.js, legacy fallback, bindings, and conflicts", 
     const { runtime, sent } = readyStore();
     const res = await startCheckout(runtime, {
       cartKey: KEY,
-      binding: { expectedAttemptId: "att_1", expectedCartVersion: -2, idempotencyKey: "bad" },
+      binding: { expectedAttemptId: "att_1", expectedCartVersion: "", idempotencyKey: "bad" },
       ...RETURN_URLS,
     });
     expect(res).toMatchObject({ status: "conflict", httpStatus: 409, code: "ATTEMPT_MISMATCH" });
@@ -302,7 +407,7 @@ describe("startCheckout AcceptUI.js, legacy fallback, bindings, and conflicts", 
     const { runtime } = readyStore({
       "commerce checkout/addons/start": () => ({
         ok: false,
-        error: { code: "COUPON_WINDOW_TOO_SHORT", attemptId: "att_9", cartVersion: 4, earliestVerificationAt: "2026-12-28T09:00:00Z" },
+        error: { code: "COUPON_WINDOW_TOO_SHORT", attemptId: "att_9", cartVersion: "v4", earliestVerificationAt: "2026-12-28T09:00:00Z" },
       }),
     });
     expect(await startCheckout(runtime, { cartKey: KEY, ...RETURN_URLS })).toMatchObject({
@@ -310,7 +415,7 @@ describe("startCheckout AcceptUI.js, legacy fallback, bindings, and conflicts", 
       httpStatus: 409,
       code: "COUPON_WINDOW_TOO_SHORT",
       attemptId: "att_9",
-      cartVersion: 4,
+      cartVersion: "v4",
       earliestVerificationAt: "2026-12-28T09:00:00Z",
     });
   });
@@ -339,81 +444,121 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
 
   test("cancelCheckout fails closed without capability and before calling payments", async () => {
     const { runtime, sent } = capabilityStore({}, { declared: { payments: [...STORE_ROUTES.payments] } });
-    const res = await cancelCheckout(runtime, { cartKey: KEY, attemptId: "att_1", cartVersion: 1, idempotencyKey: "k_1" });
+    const res = await cancelCheckout(runtime, { cartKey: KEY, attemptId: "att_1", cartVersion: "v1", idempotencyKey: "k_1" });
     expect(res).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_HELD" });
     expect(sent).toEqual([]);
 
     const noHold = capabilityStore({}, { declared: { coupons: ["holds/pin"] } });
-    const res2 = await cancelCheckout(noHold.runtime, { cartKey: KEY, attemptId: "att_1", cartVersion: 1, idempotencyKey: "k_2", couponRef: "c_1" });
+    const res2 = await cancelCheckout(noHold.runtime, { cartKey: KEY, attemptId: "att_1", cartVersion: "v1", idempotencyKey: "k_2", couponRef: "c_1" });
     expect(res2).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_HELD" });
     expect(noHold.sent).toEqual([]);
   });
 
-  test("cancelCheckout releases holds in reserve phase after terminal unpaid confirmation", async () => {
+  test("cancelCheckout CAS-begins in Commerce, records terminal unpaid, releases holds, and checkpoints by generation", async () => {
     const { runtime, sent } = capabilityStore({
+      "commerce checkout/cancel": defaultCancelOk,
       "payments settlement/cancel": () => ({
         attemptId: "att_1", orderId: "order:1", lockVersion: 1, outcome: "expired-unpaid",
         session: { sessionId: "sess_1", createdAt: "2026-12-28T00:00:00Z", expiresAt: "2026-12-28T00:15:00Z" },
       }),
+      "commerce checkout/session": (body: Record<string, unknown>) => ({
+        orderId: "order:1",
+        phase: body.outcome === "release-checkpoint" && body.checkpoint === "stock" ? "released" : "releasing",
+      }),
       "coupons holds/release": () => ({ ok: true }),
       "inventory holds/release": () => ({ ok: true }),
-      "commerce checkout/session": () => ({ orderId: "order:1", phase: "released" }),
     });
     const res = await cancelCheckout(runtime, {
-      cartKey: KEY, attemptId: "att_1", cartVersion: 2, idempotencyKey: "cancel_1", couponRef: "c_1", inventoryRef: "i_1",
+      cartKey: KEY, attemptId: "att_1", cartVersion: "v2", idempotencyKey: "cancel_1", couponRef: "c_1", inventoryRef: "i_1",
     });
     expect(res).toEqual({ status: "released", orderId: "order:1", attemptId: "att_1" });
     expect(sent.map((s) => `${s.plugin}:${s.route}`)).toEqual([
-      "payments:settlement/cancel", "coupons:holds/release", "inventory:holds/release", "commerce:checkout/session",
+      "commerce:checkout/cancel",
+      "payments:settlement/cancel",
+      "commerce:checkout/session",
+      "coupons:holds/release",
+      "inventory:holds/release",
+      "commerce:checkout/session",
+      "commerce:checkout/session",
     ]);
+    const checkpoints = sent.slice(-2).map((s) => s.body);
+    expect(checkpoints).toEqual([
+      { orderId: "order:1", lockVersion: 1, outcome: "release-checkpoint", checkpoint: "coupon", generation: 2 },
+      { orderId: "order:1", lockVersion: 1, outcome: "release-checkpoint", checkpoint: "stock", generation: 2 },
+    ]);
+  });
+
+  test("cancelCheckout returns Commerce conflict before calling Payments", async () => {
+    const { runtime, sent } = capabilityStore({
+      "commerce checkout/cancel": () => ({
+        ok: false,
+        error: { code: "PAYMENT_HELD", attemptId: "att_1", cartVersion: "v2", earliestVerificationAt: "2026-12-28T09:00:00Z" },
+      }),
+    });
+    expect(await cancelCheckout(runtime, {
+      cartKey: KEY, attemptId: "att_1", cartVersion: "v2", idempotencyKey: "cancel_blocked",
+    })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_HELD", earliestVerificationAt: "2026-12-28T09:00:00Z" });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.route).toBe("checkout/cancel");
   });
 
   test("cancelCheckout returns PROVIDER_UNAVAILABLE if Commerce refuses session release, or ALREADY_PAID if paid", async () => {
     const refused = capabilityStore({
+      "commerce checkout/cancel": defaultCancelOk,
       "payments settlement/cancel": () => ({
         attemptId: "att_1", orderId: "order:1", lockVersion: 1, outcome: "not-created",
       }),
     });
-    expect(await cancelCheckout(refused.runtime, { cartKey: KEY, attemptId: "att_1", cartVersion: 2, idempotencyKey: "cancel_r" }))
+    expect(await cancelCheckout(refused.runtime, { cartKey: KEY, attemptId: "att_1", cartVersion: "v2", idempotencyKey: "cancel_r" }))
       .toMatchObject({ status: "conflict", httpStatus: 503, code: "PROVIDER_UNAVAILABLE" });
 
     const paid = capabilityStore({
+      "commerce checkout/cancel": defaultCancelOk,
       "payments settlement/cancel": () => ({
         attemptId: "att_1", orderId: "order:1", lockVersion: 1, outcome: "not-created",
       }),
       "commerce checkout/session": () => ({ orderId: "order:1", phase: "paid" }),
     });
-    expect(await cancelCheckout(paid.runtime, { cartKey: KEY, attemptId: "att_1", cartVersion: 2, idempotencyKey: "cancel_p" }))
+    expect(await cancelCheckout(paid.runtime, { cartKey: KEY, attemptId: "att_1", cartVersion: "v2", idempotencyKey: "cancel_p" }))
       .toMatchObject({ status: "conflict", httpStatus: 409, code: "ALREADY_PAID" });
   });
 
-  test("cancelCheckout handles in_flight, held, and paid-observed without releasing holds", async () => {
+  test("cancelCheckout reports in_flight and held to Commerce without releasing holds, and delivers paid-observed events", async () => {
     const inFlight = capabilityStore({
+      "commerce checkout/cancel": defaultCancelOk,
       "payments settlement/cancel": () => ({ outcome: "in_flight", orderId: "order:1", earliestVerificationAt: "2026-12-28T08:00:00Z" }),
+      "commerce checkout/session": () => ({ orderId: "order:1", phase: "in_flight" }),
     });
     expect(await cancelCheckout(inFlight.runtime, {
-      cartKey: KEY, attemptId: "att_1", cartVersion: 2, idempotencyKey: "c1", couponRef: "c_1",
+      cartKey: KEY, attemptId: "att_1", cartVersion: "v2", idempotencyKey: "c1", couponRef: "c_1",
     })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_IN_FLIGHT", earliestVerificationAt: "2026-12-28T08:00:00Z" });
-    expect(inFlight.sent).toHaveLength(1);
+    expect(inFlight.sent.map((s) => `${s.plugin}:${s.route}`)).toEqual([
+      "commerce:checkout/cancel", "payments:settlement/cancel", "commerce:checkout/session",
+    ]);
 
     const held = capabilityStore({
-      "payments settlement/cancel": () => ({ outcome: "held", orderId: "order:1", earliestVerificationAt: "2026-12-28T08:20:00Z" }),
+      "commerce checkout/cancel": defaultCancelOk,
+      "payments settlement/cancel": () => ({ outcome: "held", orderId: "order:1", reason: "fds_review", earliestVerificationAt: "2026-12-28T08:20:00Z" }),
+      "commerce checkout/session": () => ({ orderId: "order:1", phase: "paying" }),
     });
     expect(await cancelCheckout(held.runtime, {
-      cartKey: KEY, attemptId: "att_1", cartVersion: 2, idempotencyKey: "c2", inventoryRef: "i_1",
+      cartKey: KEY, attemptId: "att_1", cartVersion: "v2", idempotencyKey: "c2", inventoryRef: "i_1",
     })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_HELD", earliestVerificationAt: "2026-12-28T08:20:00Z" });
-    expect(held.sent).toHaveLength(1);
+    expect(held.sent[2]?.body).toEqual({
+      orderId: "order:1", lockVersion: 1, outcome: "held", earliestVerificationAt: "2026-12-28T08:20:00Z", reason: "fds_review", generation: 2,
+    });
 
     const paidObserved = capabilityStore({
+      "commerce checkout/cancel": defaultCancelOk,
       "payments settlement/cancel": () => ({ outcome: "paid-observed", orderId: "order:1", events: [event(1)] }),
       "commerce checkout/financial-event": (body) => recorded(body as { evidence: { orderId: string } }),
       "payments settlement/ack": () => ({ ok: true }),
     });
     expect(await cancelCheckout(paidObserved.runtime, {
-      cartKey: KEY, attemptId: "att_1", cartVersion: 2, idempotencyKey: "c3", couponRef: "c_1",
+      cartKey: KEY, attemptId: "att_1", cartVersion: "v2", idempotencyKey: "c3", couponRef: "c_1",
     })).toMatchObject({ status: "conflict", httpStatus: 409, code: "ALREADY_PAID" });
     expect(paidObserved.sent.map((s) => `${s.plugin}:${s.route}`)).toEqual([
-      "payments:settlement/cancel", "commerce:checkout/financial-event", "payments:settlement/ack",
+      "commerce:checkout/cancel", "payments:settlement/cancel", "commerce:checkout/financial-event", "payments:settlement/ack",
     ]);
   });
 
@@ -421,7 +566,7 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
     const nonce = "opaque_nonce_do_not_echo_12345";
     const bad = capabilityStore({});
     const badRes = await submitPayment(bad.runtime, {
-      cartKey: KEY, attemptId: "att_1", submissionId: "sub_1", cartVersion: 1, idempotencyKey: "k_bad",
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_1", cartVersion: "v1", idempotencyKey: "k_bad",
       displayedTotal: TOTAL,
       opaqueData: { dataDescriptor: "UNTRUSTED.DESCRIPTOR" as never, dataValue: nonce },
     });
@@ -433,7 +578,7 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
       "payments settlement/submit": () => ({ outcome: "declined", orderId: "order:1", message: "CVV mismatch" }),
     });
     const declinedRes = await submitPayment(declined.runtime, {
-      cartKey: KEY, attemptId: "att_1", submissionId: "sub_2", cartVersion: 1, idempotencyKey: "k_dec",
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_2", cartVersion: "v1", idempotencyKey: "k_dec",
       displayedTotal: TOTAL,
       opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: nonce },
     });
@@ -447,7 +592,7 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
       "commerce checkout/addons/start": () => ({ ok: true, checkout: { state: "paid", order: { orderId: "order:1" } } }),
     });
     const paidRes = await submitPayment(paid.runtime, {
-      cartKey: KEY, attemptId: "att_1", submissionId: "sub_3", cartVersion: 1, idempotencyKey: "k_paid",
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_3", cartVersion: "v1", idempotencyKey: "k_paid",
       displayedTotal: TOTAL,
       opaqueData: { dataDescriptor: "COMMON.APPLE.INAPP.PAYMENT", dataValue: nonce },
     });
@@ -458,7 +603,7 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
   test("submitPayment fails closed without capability and passes through held/in_flight/503", async () => {
     const missing = capabilityStore({}, { declared: { payments: [...STORE_ROUTES.payments] } });
     expect(await submitPayment(missing.runtime, {
-      cartKey: KEY, attemptId: "att_1", submissionId: "sub_1", cartVersion: 1, idempotencyKey: "k_miss",
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_1", cartVersion: "v1", idempotencyKey: "k_miss",
       displayedTotal: TOTAL,
       opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "nonce_1" },
     })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_HELD" });
@@ -466,21 +611,21 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
 
     const held = capabilityStore({ "payments settlement/submit": () => ({ outcome: "held", orderId: "order:1" }) });
     expect(await submitPayment(held.runtime, {
-      cartKey: KEY, attemptId: "att_1", submissionId: "sub_2", cartVersion: 1, idempotencyKey: "k_h",
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_2", cartVersion: "v1", idempotencyKey: "k_h",
       displayedTotal: TOTAL,
       opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "nonce_2" },
     })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_HELD" });
 
     const inflight = capabilityStore({ "payments settlement/submit": () => ({ outcome: "in_flight", orderId: "order:1" }) });
     expect(await submitPayment(inflight.runtime, {
-      cartKey: KEY, attemptId: "att_1", submissionId: "sub_3", cartVersion: 1, idempotencyKey: "k_i",
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_3", cartVersion: "v1", idempotencyKey: "k_i",
       displayedTotal: TOTAL,
       opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "nonce_3" },
     })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_IN_FLIGHT" });
 
     const broken = capabilityStore({});
     expect(await submitPayment(broken.runtime, {
-      cartKey: KEY, attemptId: "att_1", submissionId: "sub_4", cartVersion: 1, idempotencyKey: "k_b",
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_4", cartVersion: "v1", idempotencyKey: "k_b",
       displayedTotal: TOTAL,
       opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "nonce_4" },
     })).toMatchObject({ status: "conflict", httpStatus: 503, code: "PROVIDER_UNAVAILABLE", retryAfterSeconds: 5 });
@@ -492,10 +637,10 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
       withEmDashRuntime: async () => { throw new Error("db down"); },
     });
     expect(await host.capabilities()).toMatchObject({ active: false, missing: ["host:unavailable"] });
-    expect(await host.cancelCheckout({ cartKey: KEY, attemptId: "att_1", cartVersion: 1, idempotencyKey: "k" }))
+    expect(await host.cancelCheckout({ cartKey: KEY, attemptId: "att_1", cartVersion: "v1", idempotencyKey: "k" }))
       .toMatchObject({ status: "conflict", httpStatus: 503, code: "PROVIDER_UNAVAILABLE" });
     expect(await host.submitPayment({
-      cartKey: KEY, attemptId: "att_1", submissionId: "s", cartVersion: 1, idempotencyKey: "k",
+      cartKey: KEY, attemptId: "att_1", submissionId: "s", cartVersion: "v1", idempotencyKey: "k",
       displayedTotal: TOTAL, opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "nonce" },
     })).toMatchObject({ status: "conflict", httpStatus: 503, code: "PROVIDER_UNAVAILABLE" });
     expect(await host.pinHolds({ orderId: "o", attemptId: "a", operationKey: "op" }))
