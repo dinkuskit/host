@@ -74,8 +74,12 @@ export async function readPaymentAccount(runtime: Pick<HostRuntime, "db">): Prom
   // A JSON.parse message can quote its input, so the error is dropped.
   try { saved = JSON.parse(setting.value ?? "null"); } catch { /* unreadable */ }
   if (!isRecord(saved)) return { state: "unreadable" };
-  const { provider, mode, ready } = saved;
-  const id = provider === "authorize_net" ? saved.merchantId : saved.accountId;
+  // payments >= 0.8 stores { active, draining }; pre-upgrade rows are flat.
+  const entry = "active" in saved ? saved.active : saved;
+  if (entry === null) return { state: "none" };
+  if (!isRecord(entry)) return { state: "unreadable" };
+  const { provider, mode, ready } = entry;
+  const id = provider === "authorize_net" ? entry.merchantId : entry.accountId;
   if ((provider !== "stripe" && provider !== "authorize_net") || (mode !== "test" && mode !== "live") ||
       typeof id !== "string" || !/^[^\s:]{1,200}$/.test(id)) return { state: "unreadable" };
   return {

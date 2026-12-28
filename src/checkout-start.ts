@@ -108,6 +108,21 @@ function conflict(
   };
 }
 
+function readIsoTime(value: unknown): string | undefined {
+  if (isText(value, 64)) return value;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    const ms = value < 1e12 ? value * 1000 : value;
+    return new Date(ms).toISOString();
+  }
+  return undefined;
+}
+
+function toEpochSeconds(iso: string | undefined): number | undefined {
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : undefined;
+}
+
 function readAcceptUi(data: Record<string, unknown>, mode: "test" | "live"): AcceptUiConfig | null {
   const raw = data.acceptUi;
   if (!isRecord(raw) || !isText(raw.apiLoginId, 200) || !isText(raw.clientKey, 512) || !isText(raw.scriptUrl, 256)) return null;
@@ -130,7 +145,7 @@ async function lockCheckout(runtime: HostRuntime, origin: string, cartKey: strin
         result: conflict(error.code, {
           attemptId: isText(error.attemptId, 200) ? error.attemptId : null,
           cartVersion: isText(error.cartVersion, 200) ? error.cartVersion : null,
-          earliestVerificationAt: isText(error.earliestVerificationAt, 64) ? error.earliestVerificationAt : undefined,
+          earliestVerificationAt: readIsoTime(error.earliestVerificationAt),
         }),
       };
     }
@@ -227,21 +242,27 @@ export async function startCheckout(runtime: HostRuntime, input: StartCheckoutIn
     }
     const pending = (code: string): StartCheckoutResult => ({ status: "pending", orderId, code });
 
-    const answer = await callPlugin(runtime, "payments", "settlement/start", { body: { lock, successUrl, cancelUrl } });
+    const startBody = lock.provider === "authorize_net" && readUnlockedCapabilities(runtime).acceptUiSubmit
+      ? { lock, successUrl, cancelUrl, flow: "accept_ui" }
+      : { lock, successUrl, cancelUrl };
+    const answer = await callPlugin(runtime, "payments", "settlement/start", { body: startBody });
     if (!answer.ok) return pending(answer.code);
     const attempt = readAttempt(answer.data);
     if (!attempt || attempt.orderId !== orderId || attempt.lockVersion !== lock.lockVersion) return pending("UNEXPECTED_ANSWER");
 
     if (attempt.outcome === "open") {
-      const told = await reportSession(runtime, attempt, origin), url = "phase" in told ? told.redirectUrl : null;
-      if (!url) return pending("SESSION_NOT_ATTACHED");
       const data = answer.data as Record<string, unknown>;
       const { provider, formToken, hostedUrl } = data;
+      const isAcceptUi = provider === "authorize_net" && data.acceptUi !== undefined && data.acceptUi !== null;
+      const acceptUi = isAcceptUi ? readAcceptUi(data, lock.mode) : null;
+      const instrument = isAcceptUi && acceptUi && readUnlockedCapabilities(runtime).commerceCancel ? "accept_ui" : undefined;
+      const told = await reportSession(runtime, attempt, origin, instrument), url = "phase" in told ? told.redirectUrl : null;
+      if (!url) return pending("SESSION_NOT_ATTACHED");
       if (provider === "authorize_net") {
         // Option B: AcceptUI.js SAQ-A lightbox when payments returns an allowlisted acceptUi descriptor.
-        if (data.acceptUi !== undefined) {
+        // Legacy Accept Hosted draining rows explicitly send `acceptUi: null` and fall through to the form branch.
+        if (isAcceptUi) {
           if (!readUnlockedCapabilities(runtime).acceptUiSubmit) return pending("UNSUPPORTED_CAPABILITY");
-          const acceptUi = readAcceptUi(data, lock.mode);
           if (!acceptUi) return pending("NO_FORM");
           return unlessPaid(runtime, origin, cartKey, {
             status: "accept_ui",
@@ -436,7 +457,7 @@ export async function cancelCheckout(runtime: HostRuntime, input: CancelCheckout
       return conflict(code, {
         attemptId: isText(err.attemptId, 200) ? err.attemptId : input.attemptId,
         cartVersion: isText(err.cartVersion, 200) ? err.cartVersion : input.cartVersion,
-        earliestVerificationAt: isText(err.earliestVerificationAt, 64) ? err.earliestVerificationAt : undefined,
+        earliestVerificationAt: readIsoTime(err.earliestVerificationAt),
       });
     }
     const c = isRecord(began.data.cancel) ? began.data.cancel : {};
@@ -460,12 +481,13 @@ export async function cancelCheckout(runtime: HostRuntime, input: CancelCheckout
     if (!isRecord(answer.data)) {
       return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
     }
-    const { outcome, earliestVerificationAt, reason, events, orderId: rawOrderId } = answer.data;
+    const { earliestVerificationAt, reason, events, orderId: rawOrderId } = answer.data;
+    const outcome = isText(answer.data.cancelOutcome, 64) ? answer.data.cancelOutcome : answer.data.outcome;
     const orderId = isText(rawOrderId, 200) ? rawOrderId : cancelState.orderId;
     const lockVersion = typeof answer.data.lockVersion === "number" && Number.isSafeInteger(answer.data.lockVersion)
       ? answer.data.lockVersion
       : cancelState.lockVersion;
-    const verifyAt = isText(earliestVerificationAt, 64) ? earliestVerificationAt : undefined;
+    const verifyAt = readIsoTime(earliestVerificationAt);
 
     if (outcome === "paid-observed" || outcome === "paid") {
       if (events !== undefined) await deliverEvents(runtime, events);
@@ -482,9 +504,10 @@ export async function cancelCheckout(runtime: HostRuntime, input: CancelCheckout
     }
     if (outcome === "held") {
       if (caps.commerceCancel && orderId && lockVersion !== null) {
+        const verifySec = toEpochSeconds(verifyAt);
         await reportLifecycleSession(runtime, {
           orderId, lockVersion, outcome: "held",
-          ...(verifyAt !== undefined ? { earliestVerificationAt: verifyAt } : {}),
+          ...(verifySec !== undefined ? { earliestVerificationAt: verifySec } : {}),
           ...(isText(reason, 200) ? { reason } : {}),
           ...(cancelState.generation !== undefined ? { generation: cancelState.generation } : {}),
         });
@@ -658,10 +681,10 @@ export async function submitPayment(runtime: HostRuntime, input: SubmitPaymentIn
     if (!isRecord(answer.data)) {
       return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
     }
-    const { outcome, orderId: rawOrderId, message, events } = answer.data;
+    const { outcome, reason, orderId: rawOrderId, message, events } = answer.data;
     const orderId = isText(rawOrderId, 200) ? rawOrderId : null;
 
-    if (outcome === "declined") {
+    if (outcome === "declined" || (outcome === "open" && reason === "declined")) {
       return {
         status: "declined",
         orderId,
@@ -670,10 +693,10 @@ export async function submitPayment(runtime: HostRuntime, input: SubmitPaymentIn
         message: isText(message, 400) ? message : "The card was declined. Check your details and try again.",
       };
     }
-    if (outcome === "held") {
+    if (outcome === "held" || (outcome === "unknown" && reason === "held_for_review")) {
       return conflict("PAYMENT_HELD", { attemptId: input.attemptId, cartVersion: input.cartVersion });
     }
-    if (outcome === "in_flight") {
+    if (outcome === "in_flight" || (outcome === "unknown" && (reason === "payment_unclear" || reason === "payment_in_flight" || reason === "busy"))) {
       return conflict("PAYMENT_IN_FLIGHT", { attemptId: input.attemptId, cartVersion: input.cartVersion });
     }
     if (outcome === "paid" || outcome === "review") {

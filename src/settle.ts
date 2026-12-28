@@ -99,8 +99,13 @@ export const isReleased = (told: Told) => "phase" in told && told.phase === "rel
  * store's address: Authorize.net's form is posted from the store's own pay page, so that page is the session's address.
  * Answers what the checkout is now, which can be paid already, or why Commerce did not take the message.
  */
-export async function reportSession(runtime: HostRuntime, { orderId, lockVersion, outcome, session }: Attempt, origin: string | null): Promise<Told> {
-  const body = { orderId, lockVersion, outcome };
+export async function reportSession(
+  runtime: HostRuntime,
+  { orderId, lockVersion, outcome, session }: Attempt,
+  origin: string | null,
+  instrument?: "stripe" | "accept_ui" | "accept_hosted",
+): Promise<Told> {
+  const body = { orderId, lockVersion, outcome, ...(instrument && outcome === "open" ? { instrument } : {}) };
   if (outcome === "open" || outcome === "expired-unpaid") {
     if (!session) return { refused: "NO_SESSION", final: false };
     const { sessionId, createdAt, expiresAt } = session;

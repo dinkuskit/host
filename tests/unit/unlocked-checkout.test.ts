@@ -6,16 +6,17 @@ import {
   readCheckoutBinding, STORE_ROUTES, type AllowedPlugin,
 } from "../../src/contract.ts";
 import { cancelCheckout, pinHolds, releaseHolds, startCheckout, submitPayment } from "../../src/checkout-start.ts";
-import { ensureHostReady, readCommerceCapabilities, readUnlockedCapabilities } from "../../src/handshake.ts";
+import { ensureHostReady, readCommerceCapabilities, readPaymentAccount, readUnlockedCapabilities } from "../../src/handshake.ts";
 import { createStoreHost } from "../../src/index.ts";
 import { event, options, recorded, type Answers, type Sent } from "./fake.ts";
 
+let mockProviderKeys: { value: string; revision: string } | null = null;
 vi.mock("emdash", async () => ({ OptionsRepository: (await import("./fake.ts")).FakeOptions }));
 vi.mock("emdash/api/route-utils", () => ({ getPublicOrigin: (_url: URL, config: { siteUrl?: string }) => config.siteUrl ?? "https://none.invalid" }));
 vi.mock("../../src/proof-key.ts", () => ({
   secretSetting: (_runtime: unknown, _plugin: string, name: string) => ({
     read: async () => name === "provider_keys"
-      ? { value: JSON.stringify({ provider: "authorize_net", mode: "test", merchantId: "anet_demo_001", ready: true }), revision: "rev-1" }
+      ? (mockProviderKeys ?? { value: JSON.stringify({ provider: "authorize_net", mode: "test", merchantId: "anet_demo_001", ready: true }), revision: "rev-1" })
       : null,
   }),
   syncHostProofKey: async () => ({ ready: true, kid: "v1" }),
@@ -107,6 +108,7 @@ const defaultCancelOk = () => ({
 });
 
 beforeEach(() => {
+  mockProviderKeys = null;
   options.reset();
   options.rows.set("dinkuskit:host:store_id", { value: "store_demo", revision: "r1" });
 });
@@ -351,6 +353,66 @@ describe("startCheckout AcceptUI.js, legacy fallback, bindings, and conflicts", 
     });
     const lockCall = sent.find((call) => call.plugin === "commerce" && call.route === "checkout/addons/start");
     expect(lockCall?.body).toEqual({ reviewToken: "rt_1", ...binding });
+    const startCall = sent.find((call) => call.plugin === "payments" && call.route === "settlement/start");
+    expect(startCall?.body).toMatchObject({ flow: "accept_ui" });
+    const sessionCall = sent.find((call) => call.plugin === "commerce" && call.route === "checkout/session");
+    expect(sessionCall?.body).toMatchObject({ outcome: "open", instrument: "accept_ui" });
+  });
+
+  test("readPaymentAccount handles nested { active, draining }, draining-only { active: null }, and legacy flat formats", async () => {
+    const { runtime } = capabilityStore({});
+    mockProviderKeys = {
+      value: JSON.stringify({
+        active: { provider: "stripe", mode: "test", accountId: "acct_nested", ready: true },
+        draining: [{ provider: "authorize_net", mode: "test", merchantId: "100001", ready: true }],
+      }),
+      revision: "rev-nested",
+    };
+    expect(await readPaymentAccount(runtime)).toEqual({
+      state: "saved", ready: true, account: { provider: "stripe", mode: "test", merchantAccountId: "acct_nested" }, revision: "rev-nested",
+    });
+
+    mockProviderKeys = {
+      value: JSON.stringify({ active: null, draining: [{ provider: "stripe", mode: "test", accountId: "acct_old", ready: true }] }),
+      revision: "rev-draining",
+    };
+    expect(await readPaymentAccount(runtime)).toEqual({ state: "none" });
+
+    mockProviderKeys = {
+      value: JSON.stringify({ provider: "authorize_net", mode: "test", merchantId: "100001", ready: true }),
+      revision: "rev-flat",
+    };
+    expect(await readPaymentAccount(runtime)).toEqual({
+      state: "saved", ready: true, account: { provider: "authorize_net", mode: "test", merchantAccountId: "100001" }, revision: "rev-flat",
+    });
+  });
+
+  test("falls through to legacy Accept Hosted form when payments returns acceptUi: null", async () => {
+    const { runtime } = readyStore({
+      "payments settlement/start": () => ({
+        attemptId: "att_1", orderId: "order:1", lockVersion: 1, outcome: "open", provider: "authorize_net",
+        session: { sessionId: "sess_1", createdAt: "2026-12-28T00:00:00Z", expiresAt: "2026-12-28T01:00:00Z" },
+        formToken: "tok_legacy", hostedUrl: "https://test.authorize.net/payment/payment", acceptUi: null,
+      }),
+    });
+    expect(await startCheckout(runtime, { cartKey: KEY, ...RETURN_URLS })).toMatchObject({
+      status: "form", orderId: "order:1", hostedUrl: "https://test.authorize.net/payment/payment", formToken: "tok_legacy",
+    });
+  });
+
+  test("omits flow: accept_ui when payments lacks settlement/submit (D16)", async () => {
+    const { runtime, sent } = readyStore({
+      "payments settlement/start": () => ({
+        attemptId: "att_1", orderId: "order:1", lockVersion: 1, outcome: "open", provider: "authorize_net",
+        session: { sessionId: "sess_1", createdAt: "2026-12-28T00:00:00Z", expiresAt: "2026-12-28T01:00:00Z" },
+        formToken: "tok_old", hostedUrl: "https://test.authorize.net/payment/payment",
+      }),
+    }, { declared: { payments: [...STORE_ROUTES.payments] } });
+    expect(await startCheckout(runtime, { cartKey: KEY, ...RETURN_URLS })).toMatchObject({
+      status: "form", formToken: "tok_old",
+    });
+    const startCall = sent.find((call) => call.plugin === "payments" && call.route === "settlement/start");
+    expect(startCall?.body).not.toHaveProperty("flow");
   });
 
   test("refuses foreign or mode-mismatched AcceptUI scriptUrl", async () => {
@@ -596,7 +658,7 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
       cartKey: KEY, attemptId: "att_1", cartVersion: "v2", idempotencyKey: "c2", inventoryRef: "i_1",
     })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_HELD", earliestVerificationAt: "2026-12-28T08:20:00Z" });
     expect(held.sent[2]?.body).toEqual({
-      orderId: "order:1", lockVersion: 1, outcome: "held", earliestVerificationAt: "2026-12-28T08:20:00Z", reason: "fds_review", generation: 2,
+      orderId: "order:1", lockVersion: 1, outcome: "held", earliestVerificationAt: Math.floor(Date.parse("2026-12-28T08:20:00Z") / 1000), reason: "fds_review", generation: 2,
     });
 
     const paidObserved = capabilityStore({
@@ -742,6 +804,63 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
       cartKey: KEY, attemptId: "att_1", submissionId: "sub_3", cartVersion: "v1", idempotencyKey: "k_i",
       displayedTotal: TOTAL,
       opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "nonce_3" },
+    })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_IN_FLIGHT" });
+
+    // Payments AttemptResult shapes returned by dinkuskit/payments:
+    // cancelOutcome on settlement/cancel and outcome/reason on settlement/submit.
+    const cancelHeld = capabilityStore({
+      "commerce checkout/cancel": defaultCancelOk,
+      "payments settlement/cancel": () => ({
+        attemptId: "att_1", orderId: "order:1", lockVersion: 1,
+        outcome: "unknown", cancelOutcome: "held", reason: "PAYMENT_HELD", earliestVerificationAt: "2026-12-28T09:00:00Z",
+      }),
+      "commerce checkout/session": () => ({ orderId: "order:1", phase: "paying" }),
+    });
+    expect(await cancelCheckout(cancelHeld.runtime, {
+      cartKey: KEY, attemptId: "att_1", cartVersion: "v2", idempotencyKey: "c_real_held",
+    })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_HELD", earliestVerificationAt: "2026-12-28T09:00:00Z" });
+    expect(cancelHeld.sent[2]?.body).toEqual({
+      orderId: "order:1", lockVersion: 1, outcome: "held", earliestVerificationAt: Math.floor(Date.parse("2026-12-28T09:00:00Z") / 1000), reason: "PAYMENT_HELD", generation: 2,
+    });
+
+    const commerceEpochHeld = capabilityStore({
+      "commerce checkout/cancel": () => ({
+        ok: false,
+        error: { code: "PAYMENT_HELD", attemptId: "att_1", cartVersion: "v2", earliestVerificationAt: 1798448400 },
+      }),
+    });
+    expect(await cancelCheckout(commerceEpochHeld.runtime, {
+      cartKey: KEY, attemptId: "att_1", cartVersion: "v2", idempotencyKey: "c_epoch_held",
+    })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_HELD", earliestVerificationAt: "2026-12-28T09:00:00.000Z" });
+
+    const submitDeclined = capabilityStore({
+      "commerce checkout/addons/start": () => ({ ok: true, lock: BASE_LOCK }),
+      "payments settlement/submit": () => ({ outcome: "open", reason: "declined", orderId: "order:1" }),
+    });
+    expect(await submitPayment(submitDeclined.runtime, {
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_real_dec", cartVersion: "v1", idempotencyKey: "k_rd",
+      displayedTotal: TOTAL,
+      opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "nonce_rd" },
+    })).toMatchObject({ status: "declined", code: "CARD_DECLINED" });
+
+    const submitHeld = capabilityStore({
+      "commerce checkout/addons/start": () => ({ ok: true, lock: BASE_LOCK }),
+      "payments settlement/submit": () => ({ outcome: "unknown", reason: "held_for_review", orderId: "order:1" }),
+    });
+    expect(await submitPayment(submitHeld.runtime, {
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_real_held", cartVersion: "v1", idempotencyKey: "k_rh",
+      displayedTotal: TOTAL,
+      opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "nonce_rh" },
+    })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_HELD" });
+
+    const submitUnclear = capabilityStore({
+      "commerce checkout/addons/start": () => ({ ok: true, lock: BASE_LOCK }),
+      "payments settlement/submit": () => ({ outcome: "unknown", reason: "payment_unclear", orderId: "order:1" }),
+    });
+    expect(await submitPayment(submitUnclear.runtime, {
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_real_unc", cartVersion: "v1", idempotencyKey: "k_ru",
+      displayedTotal: TOTAL,
+      opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: "nonce_ru" },
     })).toMatchObject({ status: "conflict", httpStatus: 409, code: "PAYMENT_IN_FLIGHT" });
 
     const broken = capabilityStore({
