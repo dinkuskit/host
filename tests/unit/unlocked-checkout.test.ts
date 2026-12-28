@@ -646,7 +646,38 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
       displayedTotal: TOTAL,
       opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: nonce },
     })).toMatchObject({ status: "conflict", httpStatus: 409, code: "ATTEMPT_MISMATCH" });
+    expect(wrongCart.sent[0]?.body).toEqual({
+      expectedAttemptId: "att_1",
+      expectedCartVersion: "v1",
+      idempotencyKey: "k_wrong",
+      displayedTotal: TOTAL,
+    });
     expect(wrongCart.sent.filter((s) => s.plugin === "payments")).toEqual([]);
+
+    const staleVersion = capabilityStore({
+      "commerce checkout/addons/start": () => ({ ok: true, lock: { ...BASE_LOCK, cartVersion: "v9" } }),
+      "payments settlement/submit": () => ({ outcome: "paid", orderId: "order:1" }),
+    });
+    expect(await submitPayment(staleVersion.runtime, {
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_stale", cartVersion: "stale-v0", idempotencyKey: "k_stale",
+      displayedTotal: TOTAL,
+      opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: nonce },
+    })).toMatchObject({ status: "conflict", httpStatus: 409, code: "ATTEMPT_MISMATCH", cartVersion: "v9" });
+    expect(staleVersion.sent.filter((s) => s.plugin === "payments")).toEqual([]);
+
+    const commerceStale = capabilityStore({
+      "commerce checkout/addons/start": () => ({
+        ok: false,
+        error: { code: "ATTEMPT_MISMATCH", attemptId: "att_1", cartVersion: "v9" },
+      }),
+      "payments settlement/submit": () => ({ outcome: "paid", orderId: "order:1" }),
+    });
+    expect(await submitPayment(commerceStale.runtime, {
+      cartKey: KEY, attemptId: "att_1", submissionId: "sub_c_stale", cartVersion: "stale-v0", idempotencyKey: "k_c_stale",
+      displayedTotal: TOTAL,
+      opaqueData: { dataDescriptor: "COMMON.ACCEPT.INAPP.PAYMENT", dataValue: nonce },
+    })).toMatchObject({ status: "conflict", httpStatus: 409, code: "ATTEMPT_MISMATCH", cartVersion: "v9" });
+    expect(commerceStale.sent.filter((s) => s.plugin === "payments")).toEqual([]);
 
     const paidCart = capabilityStore({
       "commerce checkout/addons/start": () => ({ ok: true, checkout: { state: "paid", order: { orderId: "order:1" } } }),

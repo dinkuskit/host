@@ -615,18 +615,26 @@ export async function submitPayment(runtime: HostRuntime, input: SubmitPaymentIn
       return conflict("PAYMENT_HELD", { attemptId: input.attemptId, cartVersion: input.cartVersion });
     }
 
-    // Authorize the shopper's cart key and active attempt through Commerce before calling Payments.
+    // Authorize the shopper's cart key and full binding (attempt, cartVersion, displayedTotal) through Commerce
+    // before dispatching to Payments.
     const origin = await siteOrigin(runtime);
     if (!origin) return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
-    const owned = await lockCheckout(runtime, origin, input.cartKey, {});
+    const owned = await lockCheckout(runtime, origin, input.cartKey, {
+      expectedAttemptId: input.attemptId,
+      expectedCartVersion: input.cartVersion,
+      idempotencyKey: input.idempotencyKey,
+      displayedTotal: input.displayedTotal,
+    });
     if ("result" in owned) {
       if (owned.result.status === "conflict") return owned.result;
       if (owned.result.status === "paid") return conflict("ALREADY_PAID", { attemptId: input.attemptId, cartVersion: input.cartVersion });
       if (owned.result.status === "ended") return conflict("ATTEMPT_MISMATCH", { attemptId: input.attemptId, cartVersion: input.cartVersion });
       return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
     }
-    if (owned.lock.payment.attemptId !== input.attemptId) {
-      return conflict("ATTEMPT_MISMATCH", { attemptId: owned.lock.payment.attemptId, cartVersion: input.cartVersion });
+    const lockVersionField = (owned.lock as unknown as Record<string, unknown>).cartVersion;
+    if (owned.lock.payment.attemptId !== input.attemptId ||
+        (input.cartVersion !== null && isText(lockVersionField, 200) && lockVersionField !== input.cartVersion)) {
+      return conflict("ATTEMPT_MISMATCH", { attemptId: owned.lock.payment.attemptId, cartVersion: isText(lockVersionField, 200) ? lockVersionField : input.cartVersion });
     }
 
     const answer = await callPlugin(runtime, "payments", "settlement/submit", {

@@ -1,6 +1,6 @@
 import { OptionsRepository } from "emdash";
 import { getPublicOrigin } from "emdash/api/route-utils";
-import { callPlugin, hasCapabilityDoors, hasDoors, isMounted, type HostRuntime } from "./call.ts";
+import { callPlugin, hasDoors, isMounted, type HostRuntime } from "./call.ts";
 import { CAPABILITY_ROUTES, HOST_CONTRACT, isRecord, isText, PROVIDER_KEYS_SETTING, STORE_ROUTES, type HostBinding, type PaymentAccount } from "./contract.ts";
 import { secretSetting, syncHostProofKey } from "./proof-key.ts";
 import { checkCourierSenders } from "./senders.ts";
@@ -163,7 +163,7 @@ export async function ensureHostReady(runtime: HostRuntime, options?: { required
     const refusal = await askPayments(runtime, saved.revision);
     if (refusal) return refusal;
     const binding: HostBinding = { ...saved.account, storeId: await storeId(runtime) };
-    const commerceCaps = hasCapabilityDoors(runtime, "commerce", CAPABILITY_ROUTES.commerce)
+    const commerceCaps = hasDoors(runtime, "commerce", CAPABILITY_ROUTES.commerce)
       ? readCommerceCapabilities(runtime)
       : undefined;
     let answer = await callPlugin(runtime, "commerce", "checkout/host", {
@@ -220,19 +220,19 @@ export interface UnlockedCapabilities {
  */
 export function readUnlockedCapabilities(runtime: Pick<HostRuntime, "getPluginRouteMeta">): UnlockedCapabilities {
   const missing: string[] = [];
-  const commerceCancel = hasCapabilityDoors(runtime, "commerce", CAPABILITY_ROUTES.commerce);
+  const commerceCancel = hasDoors(runtime, "commerce", CAPABILITY_ROUTES.commerce);
   if (!commerceCancel) missing.push("commerce:checkout/cancel");
-  const cancel = hasCapabilityDoors(runtime, "payments", ["settlement/cancel"]);
+  const cancel = hasDoors(runtime, "payments", ["settlement/cancel"]);
   if (!cancel) missing.push("payments:settlement/cancel");
-  const acceptUiSubmit = hasCapabilityDoors(runtime, "payments", ["settlement/submit"]);
+  const acceptUiSubmit = hasDoors(runtime, "payments", ["settlement/submit"]);
   if (!acceptUiSubmit) missing.push("payments:settlement/submit");
 
   const couponsMounted = isMounted(runtime, "coupons");
-  const couponHolds = !couponsMounted || hasCapabilityDoors(runtime, "coupons", CAPABILITY_ROUTES.coupons);
+  const couponHolds = !couponsMounted || hasDoors(runtime, "coupons", CAPABILITY_ROUTES.coupons);
   if (couponsMounted && !couponHolds) missing.push("coupons:holds/pin+release");
 
   const inventoryMounted = isMounted(runtime, "inventory");
-  const inventoryHolds = !inventoryMounted || hasCapabilityDoors(runtime, "inventory", CAPABILITY_ROUTES.inventory);
+  const inventoryHolds = !inventoryMounted || hasDoors(runtime, "inventory", CAPABILITY_ROUTES.inventory);
   if (inventoryMounted && !inventoryHolds) missing.push("inventory:holds/pin+release");
 
   return Object.freeze({

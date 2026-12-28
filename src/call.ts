@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { withEmDashRuntime } from "emdash/middleware";
 import {
   BRIDGE_BUDGET, CAPABILITY_ROUTES, isRecord, PLUGIN_IDS, READ_ROUTES, STORE_ROUTES,
-  type AllowedPlugin, type AllowedRoute, type CapabilityPlugin, type CapabilityRoute, type StorePlugin,
+  type AllowedPlugin, type AllowedRoute, type CapabilityPlugin, type StorePlugin,
 } from "./contract.ts";
 
 type EmDashRuntime = Parameters<Parameters<typeof withEmDashRuntime>[0]>[0];
@@ -150,14 +150,6 @@ export function isMounted(runtime: Pick<HostRuntime, "getPluginRouteMeta">, plug
  * answers "private", but it can't say which methods it takes.
  */
 export function hasDoors<P extends AllowedPlugin>(runtime: Pick<HostRuntime, "getPluginRouteMeta">, plugin: P, routes: readonly AllowedRoute<P>[]): boolean {
-  return routes.every((route) => {
-    const door = runtime.getPluginRouteMeta(PLUGIN_IDS[plugin], route);
-    return door?.public === false && door.methods?.includes("POST") === true;
-  });
-}
-
-/** Whether a plugin declares a set of optional capability doors (`CAPABILITY_ROUTES`). */
-export function hasCapabilityDoors<P extends CapabilityPlugin>(runtime: Pick<HostRuntime, "getPluginRouteMeta">, plugin: P, routes: readonly CapabilityRoute<P>[]): boolean {
   return routes.every((route) => {
     const door = runtime.getPluginRouteMeta(PLUGIN_IDS[plugin], route);
     return door?.public === false && door.methods?.includes("POST") === true;
