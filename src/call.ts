@@ -50,8 +50,18 @@ export function refusalCode(error: unknown): string {
 export type BudgetPhase = "work" | "reserve";
 export interface BridgeBudgetLimits { work: number; reserve: number; total: number }
 export interface BridgeBudgetUsage { used: number; workLimit: number; reserveLimit: number; totalLimit: number }
+export interface WorkLease { draw(slots?: number): void; release(): void }
 
-const budgetStore = new AsyncLocalStorage<BridgeBudgetUsage>();
+interface BudgetState {
+  workUsed: number;
+  reserveUsed: number;
+  leasedWork: number;
+  workLimit: number;
+  reserveLimit: number;
+  totalLimit: number;
+}
+
+const budgetStore = new AsyncLocalStorage<BudgetState>();
 
 /**
  * Runs `work` with a hard per-route host-bridge call budget (default 27 work + 3 reserve = 30 total).
@@ -63,26 +73,75 @@ export async function withBridgeBudget<T>(
   limits: BridgeBudgetLimits = BRIDGE_BUDGET,
 ): Promise<T> {
   if (budgetStore.getStore()) return work();
-  const state: BridgeBudgetUsage = { used: 0, workLimit: limits.work, reserveLimit: limits.reserve, totalLimit: limits.total };
+  const state: BudgetState = {
+    workUsed: 0,
+    reserveUsed: 0,
+    leasedWork: 0,
+    workLimit: limits.work,
+    reserveLimit: limits.reserve,
+    totalLimit: limits.total,
+  };
   return budgetStore.run(state, work);
 }
 
 /** Current call-budget usage for this async route context, or null when running outside `withBridgeBudget`. */
 export function bridgeUsage(_runtime?: HostRuntime): BridgeBudgetUsage | null {
   const state = budgetStore.getStore();
-  return state ? { ...state } : null;
+  if (!state) return null;
+  return {
+    used: state.workUsed + state.reserveUsed,
+    workLimit: state.workLimit,
+    reserveLimit: state.reserveLimit,
+    totalLimit: state.totalLimit,
+  };
+}
+
+/**
+ * Synchronously leases `slots` calls from the route's remaining work budget (`27` limit).
+ * Unleased work calls and `"reserve"` calls cannot steal leased slots; `draw` releases slots immediately before
+ * executing leased calls, and `release` returns any unused slots on early exit.
+ */
+export function tryLeaseWork(_runtime: HostRuntime, slots: number): WorkLease | null {
+  if (!Number.isSafeInteger(slots) || slots < 0) return null;
+  const state = budgetStore.getStore();
+  if (!state || slots === 0) return { draw() {}, release() {} };
+  if (state.workUsed + state.leasedWork + slots > state.workLimit ||
+      state.workUsed + state.reserveUsed + state.leasedWork + slots > state.totalLimit) {
+    return null;
+  }
+  state.leasedWork += slots;
+  let remaining = slots;
+  return {
+    draw(count = 1) {
+      if (!Number.isSafeInteger(count) || count <= 0 || remaining <= 0) return;
+      const take = Math.min(count, remaining);
+      state.leasedWork -= take;
+      remaining -= take;
+    },
+    release() {
+      if (remaining > 0) {
+        state.leasedWork -= remaining;
+        remaining = 0;
+      }
+    },
+  };
 }
 
 function consumeBudget(_runtime: HostRuntime, phase: BudgetPhase): void {
   const state = budgetStore.getStore();
   if (!state) return;
-  const limit = phase === "reserve" ? state.totalLimit : state.workLimit;
-  if (state.used >= limit) {
-    throw new Error(phase === "reserve"
-      ? "BRIDGE_BUDGET_EXCEEDED: host bridge call budget exhausted."
-      : "BRIDGE_BUDGET_WORK_EXCEEDED: work budget exhausted; reserve calls remain for checkpointing.");
+  if (phase === "work") {
+    if (state.workUsed + state.leasedWork >= state.workLimit ||
+        state.workUsed + state.reserveUsed + state.leasedWork >= state.totalLimit) {
+      throw new Error("BRIDGE_BUDGET_WORK_EXCEEDED: work budget exhausted; reserve calls remain for checkpointing.");
+    }
+    state.workUsed += 1;
+    return;
   }
-  state.used += 1;
+  if (state.workUsed + state.reserveUsed + state.leasedWork >= state.totalLimit) {
+    throw new Error("BRIDGE_BUDGET_EXCEEDED: host bridge call budget exhausted.");
+  }
+  state.reserveUsed += 1;
 }
 
 function isAllowedRoute(plugin: string, route: string): boolean {

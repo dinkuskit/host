@@ -13,9 +13,9 @@ import { handleWebhook } from "./webhook.ts";
 export {
   ACCEPT_UI_DESCRIPTORS, ACCEPT_UI_SCRIPT_URLS, BRIDGE_BUDGET, CAPABILITY_ROUTES,
   CHECKOUT_ERROR_PRECEDENCE, CHECKOUT_ERROR_STATUS, PAY_PAGE_PATH, PLUGIN_IDS,
-  isCheckoutErrorCode, isMoneyAmount, pickCheckoutError, readCheckoutBinding,
+  RESERVED_CHECKOUT_BINDING_KEYS, isCheckoutErrorCode, isMoneyAmount, pickCheckoutError, readCheckoutBinding,
 } from "./contract.ts";
-export { bridgeUsage, withBridgeBudget } from "./call.ts";
+export { bridgeUsage, tryLeaseWork, withBridgeBudget } from "./call.ts";
 export { readTrustedReturnOrigin, visitorIp } from "./request.ts";
 export { createStoreServices } from "./services.ts";
 export type {
@@ -27,8 +27,9 @@ export { readCommerceCapabilities };
 export type {
   AcceptUiDescriptor, AllowedPlugin, AllowedRoute, CapabilityPlugin, CapabilityRoute,
   CheckoutBindingInput, CheckoutErrorCode, CheckoutInstrument, MoneyAmount, PinnedHoldRefs,
+  ReservedCheckoutBindingKey,
 } from "./contract.ts";
-export type { BudgetPhase, BridgeBudgetLimits, BridgeBudgetUsage } from "./call.ts";
+export type { BudgetPhase, BridgeBudgetLimits, BridgeBudgetUsage, WorkLease } from "./call.ts";
 export type { CommerceCapabilities, HostBanner, HostCode, HostHealth, HostReadiness, HostState, HostWarning, UnlockedCapabilities } from "./handshake.ts";
 export type { StoreServiceResolver, StoreServices } from "./services.ts";
 

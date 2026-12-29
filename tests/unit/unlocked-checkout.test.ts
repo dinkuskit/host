@@ -341,7 +341,7 @@ describe("startCheckout AcceptUI.js, legacy fallback, bindings, and conflicts", 
       expectedCartVersion: "v3",
       idempotencyKey: "idem_1",
       instrument: "accept_ui" as const,
-      pinnedHolds: { couponRef: "c_1", stockRef: "s_1" },
+      displayedTotal: TOTAL,
     };
     const res = await startCheckout(runtime, { cartKey: KEY, checkout: { reviewToken: "rt_1" }, binding, ...RETURN_URLS });
     expect(res).toEqual({
@@ -590,11 +590,11 @@ describe("pinHolds, releaseHolds, cancelCheckout, and submitPayment", () => {
       "payments:settlement/cancel",
       "commerce:checkout/session",
       "coupons:holds/release",
+      "commerce:checkout/session",
       "inventory:holds/release",
       "commerce:checkout/session",
-      "commerce:checkout/session",
     ]);
-    const checkpoints = sent.slice(-2).map((s) => s.body);
+    const checkpoints = [sent[4]?.body, sent[6]?.body];
     expect(checkpoints).toEqual([
       { orderId: "order:1", lockVersion: 1, outcome: "release-checkpoint", checkpoint: "coupon", generation: 2 },
       { orderId: "order:1", lockVersion: 1, outcome: "release-checkpoint", checkpoint: "stock", generation: 2 },

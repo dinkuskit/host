@@ -167,43 +167,90 @@ export function isMoneyAmount(value: unknown): value is MoneyAmount {
     isText(value.minor, 18) && /^\d{1,18}$/.test(value.minor);
 }
 
+/** Canonical 7 keys reserved exclusively for `input.binding` (D2); forbidden as own properties on `input.checkout`. */
+export const RESERVED_CHECKOUT_BINDING_KEYS = Object.freeze([
+  "expectedAttemptId",
+  "expectedCartVersion",
+  "idempotencyKey",
+  "displayedTotal",
+  "instrument",
+  "couponDeadlineAt",
+  "pinnedHolds",
+] as const);
+export type ReservedCheckoutBindingKey = (typeof RESERVED_CHECKOUT_BINDING_KEYS)[number];
+
 const INSTRUMENTS = new Set<unknown>(["stripe", "accept_ui", "accept_hosted"] satisfies CheckoutInstrument[]);
 
-/** Validates a bound checkout POST payload strictly; returns null on any missing or malformed field. */
+/** Validates a bound checkout POST payload strictly; returns null on any missing, explicit undefined, or contradictory field. */
 export function readCheckoutBinding(value: unknown, { requireDisplayedTotal = false } = {}): CheckoutBindingInput | null {
   if (!isRecord(value)) return null;
-  const { expectedAttemptId, expectedCartVersion, idempotencyKey, displayedTotal, instrument, couponDeadlineAt, pinnedHolds } = value;
-  if (expectedAttemptId !== null && !isText(expectedAttemptId, 200)) return null;
-  if (expectedCartVersion !== null && !isText(expectedCartVersion, 200)) return null;
-  if (!isText(idempotencyKey, 200)) return null;
-  if (displayedTotal !== undefined) {
-    if (!isText(displayedTotal, 64)) return null;
-  } else if (requireDisplayedTotal) {
-    return null;
-  }
-  if (instrument !== undefined && !INSTRUMENTS.has(instrument)) return null;
-  if (couponDeadlineAt !== undefined && (typeof couponDeadlineAt !== "number" || !Number.isSafeInteger(couponDeadlineAt) || couponDeadlineAt < 0)) {
-    return null;
-  }
-  let normalizedHolds: PinnedHoldRefs | undefined;
-  if (pinnedHolds !== undefined) {
-    if (!isRecord(pinnedHolds)) return null;
-    if (pinnedHolds.couponRef !== undefined && !isText(pinnedHolds.couponRef, 200)) return null;
-    if (pinnedHolds.stockRef !== undefined && !isText(pinnedHolds.stockRef, 200)) return null;
-    normalizedHolds = {
-      ...(pinnedHolds.couponRef !== undefined ? { couponRef: pinnedHolds.couponRef } : {}),
-      ...(pinnedHolds.stockRef !== undefined ? { stockRef: pinnedHolds.stockRef } : {}),
+  try {
+    const expectedAttemptId = value.expectedAttemptId;
+    const expectedCartVersion = value.expectedCartVersion;
+    const idempotencyKey = value.idempotencyKey;
+    const displayedTotal = value.displayedTotal;
+    const instrument = value.instrument;
+    const couponDeadlineAt = value.couponDeadlineAt;
+    const pinnedHolds = value.pinnedHolds;
+
+    const readFields: Record<ReservedCheckoutBindingKey, unknown> = {
+      expectedAttemptId,
+      expectedCartVersion,
+      idempotencyKey,
+      displayedTotal,
+      instrument,
+      couponDeadlineAt,
+      pinnedHolds,
     };
+    for (const key of RESERVED_CHECKOUT_BINDING_KEYS) {
+      if (Object.hasOwn(value, key) && readFields[key] === undefined) return null;
+    }
+
+    if (expectedAttemptId !== null && (!isText(expectedAttemptId, 200) || expectedAttemptId.trim().length === 0)) return null;
+    if (expectedCartVersion !== null && (!isText(expectedCartVersion, 200) || expectedCartVersion.trim().length === 0)) return null;
+    if (!isText(idempotencyKey, 200) || idempotencyKey.trim().length === 0) return null;
+    if (displayedTotal !== undefined) {
+      if (!isText(displayedTotal, 64) || displayedTotal.trim().length === 0) return null;
+    } else if (requireDisplayedTotal) {
+      return null;
+    }
+    if (instrument !== undefined && !INSTRUMENTS.has(instrument)) return null;
+    if (couponDeadlineAt !== undefined && (typeof couponDeadlineAt !== "number" || !Number.isSafeInteger(couponDeadlineAt) || couponDeadlineAt < 0)) {
+      return null;
+    }
+    let normalizedHolds: PinnedHoldRefs | undefined;
+    if (pinnedHolds !== undefined) {
+      if (!isRecord(pinnedHolds)) return null;
+      const couponRef = pinnedHolds.couponRef;
+      const stockRef = pinnedHolds.stockRef;
+      if (Object.hasOwn(pinnedHolds, "couponRef") && couponRef === undefined) return null;
+      if (Object.hasOwn(pinnedHolds, "stockRef") && stockRef === undefined) return null;
+      if (couponRef !== undefined && (!isText(couponRef, 200) || couponRef.trim().length === 0)) return null;
+      if (stockRef !== undefined && (!isText(stockRef, 200) || stockRef.trim().length === 0)) return null;
+      normalizedHolds = {
+        ...(couponRef !== undefined ? { couponRef } : {}),
+        ...(stockRef !== undefined ? { stockRef } : {}),
+      };
+    }
+    // Initial issuance (`expectedAttemptId: null`) cannot carry frozen attempt references (D3).
+    if (expectedAttemptId === null) {
+      if (couponDeadlineAt !== undefined) return null;
+      if (normalizedHolds !== undefined && (normalizedHolds.couponRef !== undefined || normalizedHolds.stockRef !== undefined)) {
+        return null;
+      }
+    }
+    return {
+      expectedAttemptId,
+      expectedCartVersion,
+      idempotencyKey,
+      ...(displayedTotal !== undefined ? { displayedTotal } : {}),
+      ...(instrument !== undefined ? { instrument: instrument as CheckoutInstrument } : {}),
+      ...(couponDeadlineAt !== undefined ? { couponDeadlineAt } : {}),
+      ...(normalizedHolds !== undefined ? { pinnedHolds: normalizedHolds } : {}),
+    };
+  } catch {
+    return null;
   }
-  return {
-    expectedAttemptId,
-    expectedCartVersion,
-    idempotencyKey,
-    ...(displayedTotal !== undefined ? { displayedTotal } : {}),
-    ...(instrument !== undefined ? { instrument: instrument as CheckoutInstrument } : {}),
-    ...(couponDeadlineAt !== undefined ? { couponDeadlineAt } : {}),
-    ...(normalizedHolds !== undefined ? { pinnedHolds: normalizedHolds } : {}),
-  };
 }
 
 /** Commerce's reads behind the MCP tools. `orders` also takes writes, so call.ts writes its whole body itself. */
