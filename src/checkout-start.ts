@@ -1,7 +1,7 @@
-import { bridgeUsage, callPlugin, isMounted, withBridgeBudget, type HostRuntime } from "./call.ts";
+import { callPlugin, isMounted, refusalCode, tryLeaseWork, withBridgeBudget, type HostRuntime, type WorkLease } from "./call.ts";
 import {
   ACCEPT_UI_DESCRIPTORS, ACCEPT_UI_SCRIPT_URLS, CHECKOUT_ERROR_STATUS, isCheckoutErrorCode,
-  isRecord, isText, readCheckoutBinding, readLock,
+  isRecord, isText, readCheckoutBinding, readLock, RESERVED_CHECKOUT_BINDING_KEYS,
   type AcceptUiDescriptor, type CheckoutBindingInput, type CheckoutErrorCode, type CheckoutLock,
 } from "./contract.ts";
 import { ensureHostReady, readPaymentAccount, readUnlockedCapabilities, siteOrigin, type HostReadiness } from "./handshake.ts";
@@ -183,10 +183,73 @@ function storeUrl(path: string, origin: string): string {
 }
 
 /**
+ * Validates and defensively snapshots `input.checkout` synchronously before any `await`.
+ * Rejects any reserved binding key appearing as an own property (even when `undefined`),
+ * and guards against post-call or Proxy-based mutations.
+ */
+function snapshotCheckout(raw: unknown): Record<string, unknown> | null {
+  if (raw === undefined) return {};
+  if (!isRecord(raw)) return null;
+  try {
+    for (const key of RESERVED_CHECKOUT_BINDING_KEYS) {
+      if (Object.hasOwn(raw, key)) return null;
+    }
+    const cloned: unknown = structuredClone(raw);
+    if (!isRecord(cloned)) return null;
+    for (const key of RESERVED_CHECKOUT_BINDING_KEYS) {
+      if (Object.hasOwn(cloned, key)) return null;
+    }
+    return cloned;
+  } catch {
+    return null;
+  }
+}
+
+/** Verifies Commerce's returned lock matches bound assertions on replay/issuance before payment mutation. */
+function matchesBindingWithLock(binding: CheckoutBindingInput, lock: CheckoutLock): CheckoutConflict | null {
+  const lockRaw = lock as unknown as Record<string, unknown>;
+  const lockCartVersion = isText(lockRaw.cartVersion, 200) ? lockRaw.cartVersion : null;
+  const fallbackVersion = lockCartVersion ?? binding.expectedCartVersion;
+  if (binding.expectedCartVersion !== null && lockCartVersion !== null && lockCartVersion !== binding.expectedCartVersion) {
+    return conflict("ATTEMPT_MISMATCH", { attemptId: lock.payment.attemptId, cartVersion: lockCartVersion });
+  }
+  if (binding.expectedAttemptId === null) return null;
+  if (lock.payment.attemptId !== binding.expectedAttemptId) {
+    return conflict("ATTEMPT_MISMATCH", { attemptId: lock.payment.attemptId, cartVersion: fallbackVersion });
+  }
+  if (binding.instrument !== undefined && isText(lockRaw.instrument, 64) && lockRaw.instrument !== binding.instrument) {
+    return conflict("ATTEMPT_MISMATCH", { attemptId: lock.payment.attemptId, cartVersion: fallbackVersion });
+  }
+  if (binding.displayedTotal !== undefined && isText(lockRaw.displayedTotal, 64) && lockRaw.displayedTotal !== binding.displayedTotal) {
+    return conflict("ATTEMPT_MISMATCH", { attemptId: lock.payment.attemptId, cartVersion: fallbackVersion });
+  }
+  if (typeof lockRaw.couponDeadlineAt === "number" && Number.isSafeInteger(lockRaw.couponDeadlineAt) &&
+      binding.couponDeadlineAt !== lockRaw.couponDeadlineAt) {
+    return conflict("ATTEMPT_MISMATCH", { attemptId: lock.payment.attemptId, cartVersion: fallbackVersion });
+  }
+  if (isRecord(lockRaw.pinnedHolds)) {
+    const lockCoupon = isText(lockRaw.pinnedHolds.couponRef, 200) ? lockRaw.pinnedHolds.couponRef : null;
+    const lockStock = isText(lockRaw.pinnedHolds.stockRef, 200) ? lockRaw.pinnedHolds.stockRef : null;
+    const bindCoupon = binding.pinnedHolds?.couponRef ?? null;
+    const bindStock = binding.pinnedHolds?.stockRef ?? null;
+    if (lockCoupon !== bindCoupon || lockStock !== bindStock) {
+      return conflict("ATTEMPT_MISMATCH", { attemptId: lock.payment.attemptId, cartVersion: fallbackVersion });
+    }
+  }
+  return null;
+}
+
+/**
  * Records what Payments knows of a checkout, then reads the cart back. Only Commerce says that an order is paid: a
  * payment it put in review stays `pending` here, whatever the provider says.
  */
-async function afterPayment(runtime: HostRuntime, origin: string, cartKey: string, lock: CheckoutLock): Promise<Settled> {
+async function afterPayment(
+  runtime: HostRuntime,
+  origin: string,
+  cartKey: string,
+  lock: CheckoutLock,
+  fenceLease?: WorkLease,
+): Promise<Settled> {
   const { orderId, payment: { attemptId } } = lock;
   const { attempt, code, refused } = await settleAttempt(runtime, attemptId);
   // Payments never heard of it, and the account it was locked to is gone: starting again could only be refused.
@@ -194,9 +257,10 @@ async function afterPayment(runtime: HostRuntime, origin: string, cartKey: strin
   if (attempt && isEnding(attempt)) {
     const told = await reportSession(runtime, attempt, origin);
     if ("refused" in told) return { status: "pending", orderId, code: "ENDING_NOT_RECORDED" };
-    if (isReleased(told)) return unlessPaid(runtime, origin, cartKey, { status: "ended", orderId });
+    if (isReleased(told)) return await unlessPaid(runtime, origin, cartKey, lock, { status: "ended", orderId }, fenceLease);
     // Someone paid at the last moment, and Commerce heard of that first.
   }
+  fenceLease?.draw(1);
   const after = await lockCheckout(runtime, origin, cartKey, {});
   // Locked but never opened, after a crash in between, is as unpaid as an open page.
   // When Payments could not read everything, the payment may be in what it didn't see.
@@ -205,12 +269,45 @@ async function afterPayment(runtime: HostRuntime, origin: string, cartKey: strin
 }
 
 /**
- * The last look before the shopper hears that a page is open or that a checkout is over. The cart may have had an earlier
- * checkout whose payment came in late, and then the order is made and nobody should be asked to pay again.
+ * Final read-only instruction fence before returning payable instructions (`accept_ui`, `form`, `redirect`) or `ended`.
+ * Propagates any settled Commerce result (`paid`, `conflict`, `ended`, `pending`, `refused`), requires an exact
+ * `(orderId, lockVersion, payment.attemptId)` lock match to emit instructions, and fails safe on check failure or
+ * budget exhaustion.
  */
-async function unlessPaid<R extends StartCheckoutResult>(runtime: HostRuntime, origin: string, cartKey: string, result: R): Promise<R | Settled> {
-  const now = await lockCheckout(runtime, origin, cartKey, {});
-  return "result" in now && now.result.status === "paid" ? now.result : result;
+async function unlessPaid<R extends StartCheckoutResult>(
+  runtime: HostRuntime,
+  origin: string,
+  cartKey: string,
+  expectedLock: CheckoutLock,
+  result: R,
+  fenceLease?: WorkLease,
+): Promise<R | Settled> {
+  fenceLease?.draw(1);
+  let now: Locked;
+  try {
+    now = await lockCheckout(runtime, origin, cartKey, {});
+  } catch (error) {
+    return { status: "pending", orderId: expectedLock.orderId, code: refusalCode(error) };
+  }
+  if ("result" in now) {
+    if (now.result.status === "ended") {
+      return result.status === "ended" ? result : now.result;
+    }
+    return now.result;
+  }
+  const { lock: active } = now;
+  if (
+    active.orderId !== expectedLock.orderId ||
+    active.lockVersion !== expectedLock.lockVersion ||
+    active.payment.attemptId !== expectedLock.payment.attemptId
+  ) {
+    const lockCartVersion = (active as unknown as Record<string, unknown>).cartVersion;
+    return conflict("ATTEMPT_MISMATCH", {
+      attemptId: active.payment.attemptId,
+      cartVersion: isText(lockCartVersion, 200) ? lockCartVersion : null,
+    });
+  }
+  return result;
 }
 
 /**
@@ -224,73 +321,123 @@ async function unlessPaid<R extends StartCheckoutResult>(runtime: HostRuntime, o
  */
 export async function startCheckout(runtime: HostRuntime, input: StartCheckoutInput): Promise<StartCheckoutResult> {
   return withBridgeBudget(runtime, async () => {
-    const { cartKey, checkout = {}, requiredMode, binding } = input;
-    if (binding !== undefined && !readCheckoutBinding(binding)) {
+    let cartKey: string;
+    let requiredMode: "test" | undefined;
+    let rawSuccessUrl: string;
+    let rawCancelUrl: string;
+    let sanitizedCheckout: Record<string, unknown> | null;
+    let sanitizedBinding: CheckoutBindingInput | null = null;
+    try {
+      if (!isRecord(input) || !isText(input.cartKey, 1024)) {
+        return conflict("ATTEMPT_MISMATCH");
+      }
+      cartKey = input.cartKey;
+      requiredMode = input.requiredMode;
+      rawSuccessUrl = input.successUrl;
+      rawCancelUrl = input.cancelUrl;
+      sanitizedCheckout = snapshotCheckout(input.checkout);
+      if (!sanitizedCheckout) {
+        return conflict("ATTEMPT_MISMATCH");
+      }
+      const rawBinding = input.binding;
+      if (rawBinding !== undefined) {
+        sanitizedBinding = readCheckoutBinding(rawBinding);
+        if (!sanitizedBinding) {
+          return conflict("ATTEMPT_MISMATCH");
+        }
+      }
+    } catch {
       return conflict("ATTEMPT_MISMATCH");
     }
-    const readiness = await ensureHostReady(runtime, requiredMode ? { requiredMode } : undefined);
-    const origin = readiness.checkoutOpen ? await siteOrigin(runtime) : null;
-    if (!origin) return { status: "closed", readiness };
-    const successUrl = storeUrl(input.successUrl, origin), cancelUrl = storeUrl(input.cancelUrl, origin);
 
-    const payload = binding ? { ...checkout, ...binding } : checkout;
-    const locked = await lockCheckout(runtime, origin, cartKey, payload);
-    if ("result" in locked) return locked.result;
-    const { lock } = locked, { orderId } = lock;
-    if (requiredMode && lock.mode !== requiredMode) {
-      return { status: "closed", readiness: { state: "incompatible", checkoutOpen: false, code: "LIVE_PAYMENTS_DISALLOWED" } };
+    const fenceLease = tryLeaseWork(runtime, 1);
+    if (!fenceLease) {
+      return { status: "pending", orderId: null, code: "BRIDGE_BUDGET_WORK_EXCEEDED" };
     }
-    const pending = (code: string): StartCheckoutResult => ({ status: "pending", orderId, code });
+    let currentOrderId: string | null = null;
+    try {
+      const readiness = await ensureHostReady(runtime, requiredMode ? { requiredMode } : undefined);
+      const origin = readiness.checkoutOpen ? await siteOrigin(runtime) : null;
+      if (!origin) return { status: "closed", readiness };
+      const successUrl = storeUrl(rawSuccessUrl, origin), cancelUrl = storeUrl(rawCancelUrl, origin);
 
-    const startBody = lock.provider === "authorize_net" && readUnlockedCapabilities(runtime).acceptUiSubmit
-      ? { lock, successUrl, cancelUrl, flow: "accept_ui" }
-      : { lock, successUrl, cancelUrl };
-    const answer = await callPlugin(runtime, "payments", "settlement/start", { body: startBody });
-    if (!answer.ok) return pending(answer.code);
-    const attempt = readAttempt(answer.data);
-    if (!attempt || attempt.orderId !== orderId || attempt.lockVersion !== lock.lockVersion) return pending("UNEXPECTED_ANSWER");
-
-    if (attempt.outcome === "open") {
-      const data = answer.data as Record<string, unknown>;
-      const { provider, formToken, hostedUrl } = data;
-      const isAcceptUi = provider === "authorize_net" && data.acceptUi !== undefined && data.acceptUi !== null;
-      const acceptUi = isAcceptUi ? readAcceptUi(data, lock.mode) : null;
-      const instrument = isAcceptUi && acceptUi && readUnlockedCapabilities(runtime).commerceCancel ? "accept_ui" : undefined;
-      const told = await reportSession(runtime, attempt, origin, instrument), url = "phase" in told ? told.redirectUrl : null;
-      if (!url) return pending("SESSION_NOT_ATTACHED");
-      if (provider === "authorize_net") {
-        // Option B: AcceptUI.js SAQ-A lightbox when payments returns an allowlisted acceptUi descriptor.
-        // Legacy Accept Hosted draining rows explicitly send `acceptUi: null` and fall through to the form branch.
-        if (isAcceptUi) {
-          if (!readUnlockedCapabilities(runtime).acceptUiSubmit) return pending("UNSUPPORTED_CAPABILITY");
-          if (!acceptUi) return pending("NO_FORM");
-          return unlessPaid(runtime, origin, cartKey, {
-            status: "accept_ui",
-            orderId,
-            attemptId: attempt.attemptId,
-            mode: lock.mode,
-            acceptUi,
-          });
-        }
-        // Legacy Accept Hosted form fallback for draining pre-upgrade attempts.
-        if (!(isText(formToken, 65_536) && isText(hostedUrl))) return pending("NO_FORM");
-        return unlessPaid(runtime, origin, cartKey, {
-          status: "form",
-          orderId,
-          payPage: url,
-          hostedUrl: String(hostedUrl),
-          formToken: String(formToken),
-        });
+      const payload = sanitizedBinding ? { ...sanitizedCheckout, ...sanitizedBinding } : sanitizedCheckout;
+      const locked = await lockCheckout(runtime, origin, cartKey, payload);
+      if ("result" in locked) return locked.result;
+      const { lock } = locked, { orderId } = lock;
+      currentOrderId = orderId;
+      if (sanitizedBinding) {
+        const mismatch = matchesBindingWithLock(sanitizedBinding, lock);
+        if (mismatch) return mismatch;
       }
-      return unlessPaid(runtime, origin, cartKey, { status: "redirect", orderId, url });
+      if (requiredMode && lock.mode !== requiredMode) {
+        return { status: "closed", readiness: { state: "incompatible", checkoutOpen: false, code: "LIVE_PAYMENTS_DISALLOWED" } };
+      }
+      const pending = (code: string): StartCheckoutResult => ({ status: "pending", orderId, code });
+
+      const startBody = lock.provider === "authorize_net" && readUnlockedCapabilities(runtime).acceptUiSubmit
+        ? { lock, successUrl, cancelUrl, flow: "accept_ui" }
+        : { lock, successUrl, cancelUrl };
+      const answer = await callPlugin(runtime, "payments", "settlement/start", { body: startBody });
+      if (!answer.ok) return pending(answer.code);
+      const attempt = readAttempt(answer.data);
+      if (!attempt || attempt.orderId !== orderId || attempt.lockVersion !== lock.lockVersion) return pending("UNEXPECTED_ANSWER");
+
+      if (attempt.outcome === "open") {
+        const data = answer.data as Record<string, unknown>;
+        const { provider, formToken, hostedUrl } = data;
+        const isAcceptUi = provider === "authorize_net" && data.acceptUi !== undefined && data.acceptUi !== null;
+        const acceptUi = isAcceptUi ? readAcceptUi(data, lock.mode) : null;
+        const instrument = isAcceptUi && acceptUi && readUnlockedCapabilities(runtime).commerceCancel ? "accept_ui" : undefined;
+        const told = await reportSession(runtime, attempt, origin, instrument), url = "phase" in told ? told.redirectUrl : null;
+        if (!url) return pending("SESSION_NOT_ATTACHED");
+        if (provider === "authorize_net") {
+          // Option B: AcceptUI.js SAQ-A lightbox when payments returns an allowlisted acceptUi descriptor.
+          // Legacy Accept Hosted draining rows explicitly send `acceptUi: null` and fall through to the form branch.
+          if (isAcceptUi) {
+            if (!readUnlockedCapabilities(runtime).acceptUiSubmit) return pending("UNSUPPORTED_CAPABILITY");
+            if (!acceptUi) return pending("NO_FORM");
+            return await unlessPaid(runtime, origin, cartKey, lock, {
+              status: "accept_ui",
+              orderId,
+              attemptId: attempt.attemptId,
+              mode: lock.mode,
+              acceptUi,
+            }, fenceLease);
+          }
+          // Legacy Accept Hosted form fallback for draining pre-upgrade attempts.
+          if (!(isText(formToken, 65_536) && isText(hostedUrl))) return pending("NO_FORM");
+          return await unlessPaid(runtime, origin, cartKey, lock, {
+            status: "form",
+            orderId,
+            payPage: url,
+            hostedUrl: String(hostedUrl),
+            formToken: String(formToken),
+          }, fenceLease);
+        }
+        return await unlessPaid(runtime, origin, cartKey, lock, { status: "redirect", orderId, url }, fenceLease);
+      }
+      // Payments hands out no proofs here, so money that was taken, in review or not, is fetched and recorded now.
+      if (attempt.outcome === "paid" || attempt.outcome === "review") return await afterPayment(runtime, origin, cartKey, lock, fenceLease);
+      if (isEnding(attempt)) {
+        const told = await reportSession(runtime, attempt, origin);
+        return "refused" in told
+          ? pending("ENDING_NOT_RECORDED")
+          : isReleased(told)
+            ? await unlessPaid(runtime, origin, cartKey, lock, { status: "ended", orderId }, fenceLease)
+            : await afterPayment(runtime, origin, cartKey, lock, fenceLease);
+      }
+      return pending(unsettled(attempt.outcome));
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("BAD_RETURN_URL")) throw error;
+      const code = refusalCode(error);
+      if (code === "BRIDGE_BUDGET_WORK_EXCEEDED" || code === "BRIDGE_BUDGET_EXCEEDED") {
+        return { status: "pending", orderId: currentOrderId, code };
+      }
+      throw error;
+    } finally {
+      fenceLease.release();
     }
-    // Payments hands out no proofs here, so money that was taken, in review or not, is fetched and recorded now.
-    if (attempt.outcome === "paid" || attempt.outcome === "review") return afterPayment(runtime, origin, cartKey, lock);
-    if (isEnding(attempt)) {
-      const told = await reportSession(runtime, attempt, origin);
-      return "refused" in told ? pending("ENDING_NOT_RECORDED") : isReleased(told) ? unlessPaid(runtime, origin, cartKey, { status: "ended", orderId }) : afterPayment(runtime, origin, cartKey, lock);
-    }
-    return pending(unsettled(attempt.outcome));
   });
 }
 
@@ -390,10 +537,10 @@ export type CancelCheckoutResult =
   | CheckoutConflict;
 
 interface CommerceCancelState {
-  orderId: string | null;
+  orderId: string;
   attemptId: string;
-  lockVersion: number | null;
-  generation: number | undefined;
+  lockVersion: number;
+  generation: number;
   cartVersion: string | null;
 }
 
@@ -404,198 +551,311 @@ async function reportLifecycleSession(
 ): Promise<{ ok: true; phase: string } | { ok: false; code: string }> {
   const answer = await callPlugin(runtime, "commerce", "checkout/session", { body, phase });
   if (!answer.ok) return { ok: false, code: answer.code };
-  if (!isRecord(answer.data) || !isText(answer.data.phase)) return { ok: false, code: "UNEXPECTED_ANSWER" };
+  if (!isRecord(answer.data)) return { ok: false, code: "UNEXPECTED_ANSWER" };
+  if (answer.data.ok === false && isRecord(answer.data.error) && isCheckoutErrorCode(answer.data.error.code)) {
+    return { ok: false, code: answer.data.error.code };
+  }
+  if (answer.data.orderId !== undefined && answer.data.orderId !== body.orderId) {
+    return { ok: false, code: "UNEXPECTED_ANSWER" };
+  }
+  if (!isText(answer.data.phase)) return { ok: false, code: "UNEXPECTED_ANSWER" };
   return { ok: true, phase: answer.data.phase };
 }
 
 /**
- * Cancels an open unpaid attempt under strict binding and capability attestation.
- * When Commerce advertises `checkout/cancel`, CAS-transitions `open -> cancelling` before calling Payments,
- * checkpoints hold releases (`coupon` then `stock`) with `generation`, and never releases holds until
- * Payments confirms terminal unpaid evidence.
+ * Cancels an open unpaid attempt under strict binding, identity, budget, and capability attestation.
+ * CAS-transitions `open -> cancelling` in Commerce before calling Payments, requires full cancel identity
+ * (`orderId`, `lockVersion`, `generation`, `attemptId`), and strictly interleaves hold releases with
+ * Commerce checkpoints (`coupon release -> coupon checkpoint -> inventory release -> inventory checkpoint`),
+ * halting immediately on `paid`, conflict, or failure.
  */
 export async function cancelCheckout(runtime: HostRuntime, input: CancelCheckoutInput): Promise<CancelCheckoutResult> {
   return withBridgeBudget(runtime, async () => {
+    if (!isRecord(input) || !isText(input.cartKey, 1024)) {
+      return conflict("ATTEMPT_MISMATCH");
+    }
+    const cartKey = input.cartKey;
+    const op = input.op ?? "begin";
+    if (op !== "begin" && op !== "recover") {
+      return conflict("ATTEMPT_MISMATCH");
+    }
+    if (input.couponRef !== undefined && (!isText(input.couponRef, 200) || input.couponRef.trim().length === 0)) {
+      return conflict("ATTEMPT_MISMATCH");
+    }
+    if (input.inventoryRef !== undefined && (!isText(input.inventoryRef, 200) || input.inventoryRef.trim().length === 0)) {
+      return conflict("ATTEMPT_MISMATCH");
+    }
+    const couponRef = input.couponRef;
+    const inventoryRef = input.inventoryRef;
     const binding = readCheckoutBinding({
       expectedAttemptId: input.attemptId,
       expectedCartVersion: input.cartVersion,
       idempotencyKey: input.idempotencyKey,
     });
     if (!binding || binding.expectedAttemptId === null) return conflict("ATTEMPT_MISMATCH");
+    const attemptId = binding.expectedAttemptId;
+    const cartVersion = binding.expectedCartVersion;
+    const idempotencyKey = binding.idempotencyKey;
 
     const caps = readUnlockedCapabilities(runtime);
+    const releaseCoupon = Boolean(couponRef && isMounted(runtime, "coupons"));
+    const releaseInventory = Boolean(inventoryRef && isMounted(runtime, "inventory"));
     if (!caps.commerceCancel || !caps.cancel ||
-        (input.couponRef && isMounted(runtime, "coupons") && !caps.couponHolds) ||
-        (input.inventoryRef && isMounted(runtime, "inventory") && !caps.inventoryHolds)) {
-      return conflict("PAYMENT_HELD", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+        (releaseCoupon && !caps.couponHolds) ||
+        (releaseInventory && !caps.inventoryHolds)) {
+      return conflict("PAYMENT_HELD", { attemptId, cartVersion });
     }
 
-    const origin = await siteOrigin(runtime);
-    if (!origin) return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
-    const began = await callPlugin(runtime, "commerce", "checkout/cancel", {
-      origin,
-      headers: { origin, "sec-fetch-site": "same-origin", [CART_KEY_HEADER]: input.cartKey },
-      body: {
-        expectedAttemptId: input.attemptId,
-        expectedCartVersion: input.cartVersion,
-        idempotencyKey: input.idempotencyKey,
-        op: input.op ?? "begin",
-      },
-    });
-    if (!began.ok) {
-      if (isCheckoutErrorCode(began.code)) {
-        return conflict(began.code, { attemptId: input.attemptId, cartVersion: input.cartVersion });
-      }
-      return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    const holds: Array<{ plugin: "coupons" | "inventory"; checkpoint: "coupon" | "stock"; holdRef: string }> = [];
+    if (releaseCoupon && couponRef) {
+      holds.push({ plugin: "coupons", checkpoint: "coupon", holdRef: couponRef });
     }
-    if (!isRecord(began.data)) {
-      return conflict("PROVIDER_UNAVAILABLE", { attemptId: input.attemptId, cartVersion: input.cartVersion });
+    if (releaseInventory && inventoryRef) {
+      holds.push({ plugin: "inventory", checkpoint: "stock", holdRef: inventoryRef });
     }
-    if (began.data.ok !== true) {
-      const err = isRecord(began.data.error) ? began.data.error : {};
-      const code = isCheckoutErrorCode(err.code) ? err.code : "PROVIDER_UNAVAILABLE";
-      return conflict(code, {
-        attemptId: isText(err.attemptId, 200) ? err.attemptId : input.attemptId,
-        cartVersion: isText(err.cartVersion, 200) ? err.cartVersion : input.cartVersion,
-        earliestVerificationAt: readIsoTime(err.earliestVerificationAt),
+
+    const requiredInitialSlots = op === "recover" ? 3 + (holds.length > 0 ? 2 : 0) : 3 + 2 * holds.length;
+    const cancelLease = tryLeaseWork(runtime, requiredInitialSlots);
+    if (!cancelLease) {
+      return conflict("PROVIDER_UNAVAILABLE", { attemptId, cartVersion });
+    }
+
+    let cancelState: CommerceCancelState | null = null;
+    try {
+      const origin = await siteOrigin(runtime);
+      if (!origin) return conflict("PROVIDER_UNAVAILABLE", { attemptId, cartVersion });
+
+      cancelLease.draw(1);
+      const began = await callPlugin(runtime, "commerce", "checkout/cancel", {
+        origin,
+        headers: { origin, "sec-fetch-site": "same-origin", [CART_KEY_HEADER]: cartKey },
+        body: {
+          expectedAttemptId: attemptId,
+          expectedCartVersion: cartVersion,
+          idempotencyKey,
+          op,
+        },
       });
-    }
-    const c = isRecord(began.data.cancel) ? began.data.cancel : {};
-    const cancelState: CommerceCancelState = {
-      orderId: isText(c.orderId, 200) ? c.orderId : null,
-      attemptId: isText(c.attemptId, 200) ? c.attemptId : input.attemptId,
-      lockVersion: typeof c.lockVersion === "number" && Number.isSafeInteger(c.lockVersion) ? c.lockVersion : null,
-      generation: typeof c.generation === "number" && Number.isSafeInteger(c.generation) ? c.generation : undefined,
-      cartVersion: isText(c.cartVersion, 200) ? c.cartVersion : input.cartVersion,
-    };
-
-    const answer = await callPlugin(runtime, "payments", "settlement/cancel", {
-      body: { attemptId: cancelState.attemptId, idempotencyKey: input.idempotencyKey },
-    });
-    if (!answer.ok) {
-      if (isCheckoutErrorCode(answer.code)) {
-        return conflict(answer.code, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+      if (!began.ok) {
+        if (isCheckoutErrorCode(began.code)) {
+          return conflict(began.code, { attemptId, cartVersion });
+        }
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId, cartVersion });
       }
-      return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-    }
-    if (!isRecord(answer.data)) {
-      return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-    }
-    const { earliestVerificationAt, reason, events, orderId: rawOrderId } = answer.data;
-    const outcome = isText(answer.data.cancelOutcome, 64) ? answer.data.cancelOutcome : answer.data.outcome;
-    const orderId = isText(rawOrderId, 200) ? rawOrderId : cancelState.orderId;
-    const lockVersion = typeof answer.data.lockVersion === "number" && Number.isSafeInteger(answer.data.lockVersion)
-      ? answer.data.lockVersion
-      : cancelState.lockVersion;
-    const verifyAt = readIsoTime(earliestVerificationAt);
-
-    if (outcome === "paid-observed" || outcome === "paid") {
-      if (events !== undefined) await deliverEvents(runtime, events);
-      return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-    }
-    if (outcome === "in_flight") {
-      if (caps.commerceCancel && orderId && lockVersion !== null) {
-        await reportLifecycleSession(runtime, {
-          orderId, lockVersion, outcome: "in_flight",
-          ...(cancelState.generation !== undefined ? { generation: cancelState.generation } : {}),
+      if (!isRecord(began.data)) {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId, cartVersion });
+      }
+      if (began.data.ok !== true) {
+        const err = isRecord(began.data.error) ? began.data.error : {};
+        const code = isCheckoutErrorCode(err.code) ? err.code : "PROVIDER_UNAVAILABLE";
+        return conflict(code, {
+          attemptId: isText(err.attemptId, 200) ? err.attemptId : attemptId,
+          cartVersion: isText(err.cartVersion, 200) ? err.cartVersion : cartVersion,
+          earliestVerificationAt: readIsoTime(err.earliestVerificationAt),
         });
       }
-      return conflict("PAYMENT_IN_FLIGHT", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion, earliestVerificationAt: verifyAt });
-    }
-    if (outcome === "held") {
-      if (caps.commerceCancel && orderId && lockVersion !== null) {
+      const c = isRecord(began.data.cancel) ? began.data.cancel : null;
+      if (!c) {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId, cartVersion });
+      }
+      if (c.cartVersion !== undefined && c.cartVersion !== null && !isText(c.cartVersion, 200)) {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId, cartVersion });
+      }
+      if (!isText(c.orderId, 200) || c.orderId.trim().length === 0 ||
+          typeof c.lockVersion !== "number" || !Number.isSafeInteger(c.lockVersion) || c.lockVersion < 0 ||
+          typeof c.generation !== "number" || !Number.isSafeInteger(c.generation) || c.generation < 0 ||
+          !isText(c.attemptId, 200) || c.attemptId.trim().length === 0) {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId, cartVersion });
+      }
+      const resolvedCartVersion = isText(c.cartVersion, 200) ? c.cartVersion : cartVersion;
+      if (c.attemptId !== attemptId) {
+        return conflict("ATTEMPT_MISMATCH", { attemptId: c.attemptId, cartVersion: resolvedCartVersion });
+      }
+      cancelState = {
+        orderId: c.orderId,
+        attemptId: c.attemptId,
+        lockVersion: c.lockVersion,
+        generation: c.generation,
+        cartVersion: resolvedCartVersion,
+      };
+
+      cancelLease.draw(1);
+      const answer = await callPlugin(runtime, "payments", "settlement/cancel", {
+        body: { attemptId: cancelState.attemptId, idempotencyKey },
+      });
+      if (!answer.ok) {
+        if (isCheckoutErrorCode(answer.code)) {
+          return conflict(answer.code, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+        }
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+      }
+      if (!isRecord(answer.data)) {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+      }
+      const {
+        earliestVerificationAt,
+        reason,
+        events,
+        orderId: rawOrderId,
+        attemptId: rawAttemptId,
+        lockVersion: rawLockVersion,
+      } = answer.data;
+      if ((rawOrderId !== undefined && rawOrderId !== cancelState.orderId) ||
+          (rawAttemptId !== undefined && rawAttemptId !== cancelState.attemptId) ||
+          (rawLockVersion !== undefined && rawLockVersion !== cancelState.lockVersion)) {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+      }
+      const outcome = isText(answer.data.cancelOutcome, 64) ? answer.data.cancelOutcome : answer.data.outcome;
+      const verifyAt = readIsoTime(earliestVerificationAt);
+
+      if (outcome === "paid-observed" || outcome === "paid") {
+        cancelLease.release();
+        if (events !== undefined) {
+          try { await deliverEvents(runtime, events); } catch { /* ALREADY_PAID still holds */ }
+        }
+        return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+      }
+      if (outcome === "in_flight") {
+        cancelLease.draw(1);
+        const reported = await reportLifecycleSession(runtime, {
+          orderId: cancelState.orderId,
+          lockVersion: cancelState.lockVersion,
+          outcome: "in_flight",
+          generation: cancelState.generation,
+        });
+        if (reported.ok && reported.phase === "paid") {
+          return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+        }
+        return conflict("PAYMENT_IN_FLIGHT", {
+          attemptId: cancelState.attemptId,
+          cartVersion: cancelState.cartVersion,
+          earliestVerificationAt: verifyAt,
+        });
+      }
+      if (outcome === "held") {
+        cancelLease.draw(1);
         const verifySec = toEpochSeconds(verifyAt);
-        await reportLifecycleSession(runtime, {
-          orderId, lockVersion, outcome: "held",
+        const reported = await reportLifecycleSession(runtime, {
+          orderId: cancelState.orderId,
+          lockVersion: cancelState.lockVersion,
+          outcome: "held",
           ...(verifySec !== undefined ? { earliestVerificationAt: verifySec } : {}),
           ...(isText(reason, 200) ? { reason } : {}),
-          ...(cancelState.generation !== undefined ? { generation: cancelState.generation } : {}),
+          generation: cancelState.generation,
+        });
+        if (reported.ok && reported.phase === "paid") {
+          return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+        }
+        return conflict("PAYMENT_HELD", {
+          attemptId: cancelState.attemptId,
+          cartVersion: cancelState.cartVersion,
+          earliestVerificationAt: verifyAt,
         });
       }
-      return conflict("PAYMENT_HELD", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion, earliestVerificationAt: verifyAt });
-    }
-    if (outcome !== "expired-unpaid" && outcome !== "not-created" && outcome !== "released") {
-      return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-    }
-
-    // Record terminal unpaid evidence in Commerce first (moves cancelling -> releasing, or released when no holds remain).
-    let commercePhase: string | null = null;
-    const attempt = readAttempt(answer.data);
-    if (attempt && isEnding(attempt)) {
-      const told = await reportSession(runtime, attempt, origin);
-      if ("refused" in told) {
+      if (outcome !== "expired-unpaid" && outcome !== "not-created" && outcome !== "released") {
         return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
       }
-      if (told.phase === "paid") {
-        return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-      }
-      commercePhase = told.phase;
-    } else if (outcome === "released" && orderId && lockVersion !== null) {
-      // `readAttempt` excludes Payments' `released` outcome; report the terminal ending explicitly to Commerce.
-      const body: Record<string, unknown> = isRecord(answer.data.session)
-        ? { orderId, lockVersion, outcome: "expired-unpaid", session: answer.data.session }
-        : { orderId, lockVersion, outcome: "not-created" };
-      if (cancelState.generation !== undefined) body.generation = cancelState.generation;
-      const told = await reportLifecycleSession(runtime, body);
-      if (!told.ok) {
-        return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-      }
-      if (told.phase === "paid") {
-        return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-      }
-      commercePhase = told.phase;
-    } else {
-      return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-    }
 
-    // Terminal unpaid confirmed: release exact holds and checkpoint each release as one bounded sequence.
-    const releaseCoupon = Boolean(input.couponRef && isMounted(runtime, "coupons"));
-    const releaseInventory = Boolean(input.inventoryRef && isMounted(runtime, "inventory"));
-    const holdsNeeded = (releaseCoupon ? 1 : 0) + (releaseInventory ? 1 : 0);
-    if (holdsNeeded > 0) {
-      const canCheckpoint = Boolean(orderId && lockVersion !== null && cancelState.generation !== undefined);
-      const checkpointsNeeded = canCheckpoint ? holdsNeeded : 0;
-      const usage = bridgeUsage(runtime);
-      if (usage) {
-        const limit = checkpointsNeeded > 0 ? usage.workLimit : usage.totalLimit;
-        if (usage.used + holdsNeeded + checkpointsNeeded > limit) {
+      // Record terminal unpaid evidence in Commerce first (moves cancelling -> releasing, or released when no holds remain).
+      let commercePhase: string | null = null;
+      const attempt = readAttempt(answer.data);
+      cancelLease.draw(1);
+      if (attempt && isEnding(attempt)) {
+        const told = await reportSession(runtime, attempt, origin);
+        if ("refused" in told) {
           return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
         }
-      }
-      const released = await releaseHolds(runtime, {
-        orderId: orderId ?? cancelState.attemptId,
-        attemptId: cancelState.attemptId,
-        operationKey: input.idempotencyKey,
-        couponRef: input.couponRef,
-        inventoryRef: input.inventoryRef,
-      });
-      if (!released.ok) {
+        if (told.phase === "paid") {
+          return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+        }
+        commercePhase = told.phase;
+      } else if (outcome === "released") {
+        // `readAttempt` excludes Payments' `released` outcome; report the terminal ending explicitly to Commerce.
+        const body: Record<string, unknown> = isRecord(answer.data.session)
+          ? { orderId: cancelState.orderId, lockVersion: cancelState.lockVersion, outcome: "expired-unpaid", session: answer.data.session, generation: cancelState.generation }
+          : { orderId: cancelState.orderId, lockVersion: cancelState.lockVersion, outcome: "not-created", generation: cancelState.generation };
+        const told = await reportLifecycleSession(runtime, body);
+        if (!told.ok) {
+          const code = isCheckoutErrorCode(told.code) ? told.code : "PROVIDER_UNAVAILABLE";
+          return conflict(code, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+        }
+        if (told.phase === "paid") {
+          return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+        }
+        commercePhase = told.phase;
+      } else {
         return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
       }
-      if (canCheckpoint && orderId && lockVersion !== null && cancelState.generation !== undefined) {
-        if (released.coupons === "ok") {
-          const cp = await reportLifecycleSession(runtime, {
-            orderId, lockVersion, outcome: "release-checkpoint", checkpoint: "coupon", generation: cancelState.generation,
-          });
-          if (!cp.ok) return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-          if (cp.phase === "paid") return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-          commercePhase = cp.phase;
-        }
-        if (released.inventory === "ok") {
-          const cp = await reportLifecycleSession(runtime, {
-            orderId, lockVersion, outcome: "release-checkpoint", checkpoint: "stock", generation: cancelState.generation,
-          });
-          if (!cp.ok) return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-          if (cp.phase === "paid") return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-          commercePhase = cp.phase;
+
+      // Terminal unpaid confirmed: strictly interleave `release -> checkpoint` per hold (coupon then inventory).
+      if (holds.length > 0) {
+        for (let i = 0; i < holds.length; i += 1) {
+          if (commercePhase !== "releasing") {
+            return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+          }
+          const hold = holds[i]!;
+          const pairLease: WorkLease | null = i === 0 || op !== "recover" ? cancelLease : tryLeaseWork(runtime, 2);
+          if (!pairLease) {
+            return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+          }
+          try {
+            pairLease.draw(1);
+            const rel = await callPlugin(runtime, hold.plugin, "holds/release", {
+              phase: "work",
+              body: {
+                orderId: cancelState.orderId,
+                attemptId: cancelState.attemptId,
+                operationKey: idempotencyKey,
+                holdRef: hold.holdRef,
+              },
+            });
+            if (!rel.ok) {
+              const code = isCheckoutErrorCode(rel.code) ? rel.code : "PROVIDER_UNAVAILABLE";
+              return conflict(code, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+            }
+            if (!isRecord(rel.data) || rel.data.ok !== true) {
+              const errCode = isRecord(rel.data) && isCheckoutErrorCode(rel.data.code) ? rel.data.code : "PROVIDER_UNAVAILABLE";
+              return conflict(errCode, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+            }
+
+            pairLease.draw(1);
+            const cp = await reportLifecycleSession(runtime, {
+              orderId: cancelState.orderId,
+              lockVersion: cancelState.lockVersion,
+              outcome: "release-checkpoint",
+              checkpoint: hold.checkpoint,
+              generation: cancelState.generation,
+            }, "work");
+            if (!cp.ok) {
+              const code = isCheckoutErrorCode(cp.code) ? cp.code : "PROVIDER_UNAVAILABLE";
+              return conflict(code, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+            }
+            if (cp.phase === "paid") {
+              return conflict("ALREADY_PAID", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+            }
+            commercePhase = cp.phase;
+          } finally {
+            if (pairLease !== cancelLease) pairLease.release();
+          }
         }
       }
-    }
 
-    if (commercePhase !== "released") {
-      return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+      if (commercePhase !== "released") {
+        return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+      }
+      return { status: "released", orderId: cancelState.orderId, attemptId: cancelState.attemptId };
+    } catch (error) {
+      const code = refusalCode(error);
+      if (code === "BRIDGE_BUDGET_WORK_EXCEEDED" || code === "BRIDGE_BUDGET_EXCEEDED") {
+        return conflict("PROVIDER_UNAVAILABLE", {
+          attemptId: cancelState?.attemptId ?? attemptId,
+          cartVersion: cancelState?.cartVersion ?? cartVersion,
+        });
+      }
+      throw error;
+    } finally {
+      cancelLease.release();
     }
-    return { status: "released", orderId, attemptId: cancelState.attemptId };
   });
 }
 
