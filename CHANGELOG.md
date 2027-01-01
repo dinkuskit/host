@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2027-01-01
 
 - **Inventory holds (Alternative 2).** Added the decoupled `InventoryHoldEngine` port, optional `inventoryEngine` /
   `resolveInventoryEngine` / `requireInventoryEngine` options on `createStoreHost` and `HostRuntime`, direct
   `pinHolds` / `releaseHolds` / `cancelCheckout` / `consumeInventoryHold` / `checkInventoryAvailability` dispatch, and
   fail-closed `INVENTORY_ENGINE_UNBOUND` / `INVENTORY_ENGINE_UNHEALTHY` operator diagnostics with non-sensitive
   `inventory_unavailable` shopper errors.
+- **Checkout.** Added unlocked checkout flow, Authorize.net AcceptUI.js wiring, inventory hold coordination, and
+  `AsyncLocalStorage`-isolated bridge budget metering; hardened final instruction fencing, cart/submit binding
+  validation, and interleaved cancel sequencing.
 - **Health.** A store without Commerce is told `COMMERCE_MISSING` alone, without `senders_invalid` beside it, and the
   courier no longer logs `SENDER_NOT_MOUNTED` for it every minute. A mounted Commerce that sends no news is still
   reported. The `TIMER_STALE` message covers local development too.
