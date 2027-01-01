@@ -1,10 +1,19 @@
-import { callPlugin, isMounted, refusalCode, tryLeaseWork, withBridgeBudget, type HostRuntime, type WorkLease } from "./call.ts";
+import { callPlugin, hasDoors, isMounted, refusalCode, tryLeaseWork, withBridgeBudget, type HostRuntime, type WorkLease } from "./call.ts";
 import {
-  ACCEPT_UI_DESCRIPTORS, ACCEPT_UI_SCRIPT_URLS, CHECKOUT_ERROR_STATUS, isCheckoutErrorCode,
+  ACCEPT_UI_DESCRIPTORS, ACCEPT_UI_SCRIPT_URLS, CAPABILITY_ROUTES, CHECKOUT_ERROR_STATUS, isCheckoutErrorCode,
   isRecord, isText, readCheckoutBinding, readLock, RESERVED_CHECKOUT_BINDING_KEYS,
   type AcceptUiDescriptor, type CheckoutBindingInput, type CheckoutErrorCode, type CheckoutLock,
 } from "./contract.ts";
-import { ensureHostReady, readPaymentAccount, readUnlockedCapabilities, siteOrigin, type HostReadiness } from "./handshake.ts";
+import {
+  ensureHostReady, readOptionalSiteId, readPaymentAccount,
+  readUnlockedCapabilities, siteOrigin, type HostReadiness,
+} from "./handshake.ts";
+import {
+  probeInventoryEngine, sanitizeEngineCode, SHOPPER_INVENTORY_ERROR_CODE, SHOPPER_INVENTORY_ERROR_MESSAGE,
+  shopperInventoryError, validateAvailabilityItems, validateHoldLines,
+  type InventoryAvailabilityItem, type InventoryEngineErrorCode,
+  type InventoryHoldEngine, type InventoryHoldLine, type ShopperInventoryError,
+} from "./inventory-engine.ts";
 import { syncHostProofKey } from "./proof-key.ts";
 import { deliverEvents, isEnding, isReleased, readAttempt, reportSession, settleAttempt, type Outcome } from "./settle.ts";
 
@@ -26,6 +35,8 @@ export interface StartCheckoutInput {
   binding?: CheckoutBindingInput;
   /** When set (for example on a proof/demo storefront), refuse live payment accounts and live locks before provider I/O. */
   requiredMode?: "test";
+  /** Optional Worker env forwarded to `resolveInventoryEngine(env)` when configured on `createStoreHost`. */
+  env?: unknown;
 }
 
 export interface AcceptUiConfig {
@@ -42,6 +53,8 @@ export interface CheckoutConflict {
   cartVersion: string | null;
   earliestVerificationAt?: string;
   retryAfterSeconds?: number;
+  /** Generic non-sensitive error code for shoppers when checkout fails closed due to inventory unavailability. */
+  shopperCode?: typeof SHOPPER_INVENTORY_ERROR_CODE;
   retryGuidance: string;
 }
 
@@ -71,7 +84,7 @@ export type StartCheckoutResult =
   /** Commerce refused; `message` is worded for the shopper. */
   | { status: "refused"; code: string; message: string }
   /** The store can't take payments now. `readiness.code` says why, for the owner. */
-  | { status: "closed"; readiness: HostReadiness };
+  | { status: "closed"; readiness: HostReadiness; shopperError?: ShopperInventoryError };
 
 type Settled = Exclude<StartCheckoutResult, { status: "redirect" | "form" | "accept_ui" | "closed" }>;
 type Locked = { lock: CheckoutLock } | { result: Settled };
@@ -84,6 +97,8 @@ const RETRY_GUIDANCE: Record<CheckoutErrorCode, string> = {
   CHECKOUT_FROZEN: "Cart editing is paused while a payment attempt is open. Cancel the open payment first.",
   PAYMENT_HELD: "This payment attempt cannot be cancelled yet. Check status again after the verification time.",
   COUPON_WINDOW_TOO_SHORT: "The coupon hold window is too short to start payment. Review the cart without the code.",
+  INVENTORY_ENGINE_UNBOUND: SHOPPER_INVENTORY_ERROR_MESSAGE,
+  INVENTORY_ENGINE_UNHEALTHY: SHOPPER_INVENTORY_ERROR_MESSAGE,
   PROVIDER_UNAVAILABLE: "The payment provider could not be reached. Wait a moment and check status before retrying.",
 };
 
@@ -96,6 +111,7 @@ function conflict(
     retryAfterSeconds?: number;
   } = {},
 ): CheckoutConflict {
+  const isInventoryError = code === "INVENTORY_ENGINE_UNBOUND" || code === "INVENTORY_ENGINE_UNHEALTHY";
   return {
     status: "conflict",
     httpStatus: CHECKOUT_ERROR_STATUS[code],
@@ -103,9 +119,52 @@ function conflict(
     attemptId,
     cartVersion,
     ...(earliestVerificationAt !== undefined ? { earliestVerificationAt } : {}),
-    ...(code === "PROVIDER_UNAVAILABLE" ? { retryAfterSeconds: retryAfterSeconds ?? 5 } : {}),
+    ...(code === "PROVIDER_UNAVAILABLE" || code === "INVENTORY_ENGINE_UNHEALTHY"
+      ? { retryAfterSeconds: retryAfterSeconds ?? 5 }
+      : {}),
+    ...(isInventoryError ? { shopperCode: SHOPPER_INVENTORY_ERROR_CODE } : {}),
     retryGuidance: RETRY_GUIDANCE[code],
   };
+}
+
+type InventoryHoldTarget =
+  | { kind: "engine"; engine: InventoryHoldEngine; maxBasketLines?: number; siteId?: string }
+  | { kind: "plugin" }
+  | { kind: "error"; code: InventoryEngineErrorCode };
+
+async function resolveInventoryHoldTarget(runtime: HostRuntime): Promise<InventoryHoldTarget> {
+  const siteId = await readOptionalSiteId(runtime);
+  const { diagnostic, engine } = await probeInventoryEngine(runtime, siteId ? { siteId } : undefined);
+  if (diagnostic.status === "ready" && engine) {
+    return {
+      kind: "engine",
+      engine,
+      ...(diagnostic.maxBasketLines !== undefined ? { maxBasketLines: diagnostic.maxBasketLines } : {}),
+      ...(siteId ? { siteId } : {}),
+    };
+  }
+  if (diagnostic.status === "unbound") return { kind: "error", code: "INVENTORY_ENGINE_UNBOUND" };
+  if (diagnostic.status === "unhealthy") return { kind: "error", code: "INVENTORY_ENGINE_UNHEALTHY" };
+  // Backward compatibility: mounted legacy plugin exposing `holds/pin` + `holds/release`.
+  if (isMounted(runtime, "inventory") && hasDoors(runtime, "inventory", CAPABILITY_ROUTES.inventory)) {
+    return { kind: "plugin" };
+  }
+  // Strict D5 fail-closed: never silently skip or fall back to standalone plugin storage.
+  return { kind: "error", code: "INVENTORY_ENGINE_UNBOUND" };
+}
+
+function hasInventoryHoldSupport(runtime: HostRuntime, readiness: HostReadiness): boolean {
+  if (readiness.inventory) return readiness.inventory.status === "ready";
+  return isMounted(runtime, "inventory") && hasDoors(runtime, "inventory", CAPABILITY_ROUTES.inventory);
+}
+
+function lockHasInventoryRef(lock: CheckoutLock): boolean {
+  const raw = lock as unknown as Record<string, unknown>;
+  if (isText(raw.inventoryRef, 200) && raw.inventoryRef.trim().length > 0) return true;
+  if (isRecord(raw.pinnedHolds) && isText(raw.pinnedHolds.stockRef, 200) && raw.pinnedHolds.stockRef.trim().length > 0) {
+    return true;
+  }
+  return false;
 }
 
 function readIsoTime(value: unknown): string | undefined {
@@ -358,8 +417,19 @@ export async function startCheckout(runtime: HostRuntime, input: StartCheckoutIn
     try {
       const readiness = await ensureHostReady(runtime, requiredMode ? { requiredMode } : undefined);
       const origin = readiness.checkoutOpen ? await siteOrigin(runtime) : null;
-      if (!origin) return { status: "closed", readiness };
+      if (!origin) {
+        return readiness.code === "INVENTORY_ENGINE_UNBOUND" || readiness.code === "INVENTORY_ENGINE_UNHEALTHY"
+          ? { status: "closed", readiness, shopperError: shopperInventoryError() }
+          : { status: "closed", readiness };
+      }
       const successUrl = storeUrl(rawSuccessUrl, origin), cancelUrl = storeUrl(rawCancelUrl, origin);
+
+      if (sanitizedBinding?.pinnedHolds?.stockRef && !hasInventoryHoldSupport(runtime, readiness)) {
+        return conflict("INVENTORY_ENGINE_UNBOUND", {
+          attemptId: sanitizedBinding.expectedAttemptId,
+          cartVersion: sanitizedBinding.expectedCartVersion,
+        });
+      }
 
       const payload = sanitizedBinding ? { ...sanitizedCheckout, ...sanitizedBinding } : sanitizedCheckout;
       const locked = await lockCheckout(runtime, origin, cartKey, payload);
@@ -369,6 +439,13 @@ export async function startCheckout(runtime: HostRuntime, input: StartCheckoutIn
       if (sanitizedBinding) {
         const mismatch = matchesBindingWithLock(sanitizedBinding, lock);
         if (mismatch) return mismatch;
+      }
+      if (lockHasInventoryRef(lock) && !hasInventoryHoldSupport(runtime, readiness)) {
+        const lockCartVersion = (lock as unknown as Record<string, unknown>).cartVersion;
+        return conflict("INVENTORY_ENGINE_UNBOUND", {
+          attemptId: lock.payment.attemptId,
+          cartVersion: isText(lockCartVersion, 200) ? lockCartVersion : null,
+        });
       }
       if (requiredMode && lock.mode !== requiredMode) {
         return { status: "closed", readiness: { state: "incompatible", checkoutOpen: false, code: "LIVE_PAYMENTS_DISALLOWED" } };
@@ -464,17 +541,74 @@ export interface HoldOperationInput {
   operationKey: string;
   couponRef?: string;
   inventoryRef?: string;
+  /** Optional SKU lines forwarded to the Store Worker `InventoryHoldEngine.pin(...)`. */
+  lines?: readonly InventoryHoldLine[];
+  /** Optional Worker env forwarded to `resolveInventoryEngine(env)`. */
+  env?: unknown;
 }
 export interface HoldOperationResult {
   ok: boolean;
   coupons: "skipped" | "ok" | "failed";
   inventory: "skipped" | "ok" | "failed";
   code: string | null;
+  retryable?: boolean;
+  /** Generic non-sensitive error code for shoppers when inventory fails closed. */
+  shopperCode?: typeof SHOPPER_INVENTORY_ERROR_CODE;
+  /** Generic non-sensitive message for shoppers when inventory fails closed. */
+  shopperMessage?: string;
 }
+
+const holdInventoryFailure = (
+  result: HoldOperationResult,
+  code: string,
+  retryable?: boolean,
+): HoldOperationResult => ({
+  ...result,
+  ok: false,
+  inventory: "failed",
+  code,
+  ...(retryable !== undefined ? { retryable } : {}),
+  shopperCode: SHOPPER_INVENTORY_ERROR_CODE,
+  shopperMessage: SHOPPER_INVENTORY_ERROR_MESSAGE,
+});
+
+const inventoryOpFailure = (code: string, retryable?: boolean) => ({
+  ok: false as const,
+  code,
+  ...(retryable !== undefined ? { retryable } : {}),
+  shopperCode: SHOPPER_INVENTORY_ERROR_CODE,
+  shopperMessage: SHOPPER_INVENTORY_ERROR_MESSAGE,
+});
+
+const isNonBlankText = (value: unknown, max = 200): value is string => isText(value, max) && value.trim().length > 0;
 
 /** Pins exact coupon and inventory holds before payment issuance (idempotent by `operationKey`). */
 export async function pinHolds(runtime: HostRuntime, input: HoldOperationInput): Promise<HoldOperationResult> {
   const result: HoldOperationResult = { ok: true, coupons: "skipped", inventory: "skipped", code: null };
+  if (input.inventoryRef !== undefined && !isNonBlankText(input.inventoryRef)) {
+    return holdInventoryFailure(result, "BAD_REQUEST");
+  }
+  let validatedLines: readonly InventoryHoldLine[] | undefined;
+  if (input.lines !== undefined) {
+    const parsed = validateHoldLines(input.lines);
+    if (!parsed) return holdInventoryFailure(result, "BAD_REQUEST");
+    validatedLines = parsed;
+  }
+
+  let inventoryTarget: InventoryHoldTarget | null = null;
+  if (input.inventoryRef) {
+    inventoryTarget = await resolveInventoryHoldTarget(runtime);
+    if (inventoryTarget.kind === "error") return holdInventoryFailure(result, inventoryTarget.code);
+    if (
+      inventoryTarget.kind === "engine" &&
+      validatedLines !== undefined &&
+      inventoryTarget.maxBasketLines !== undefined &&
+      validatedLines.length > inventoryTarget.maxBasketLines
+    ) {
+      return holdInventoryFailure(result, "MAX_BASKET_LINES_EXCEEDED");
+    }
+  }
+
   const caps = readUnlockedCapabilities(runtime);
   if (input.couponRef && isMounted(runtime, "coupons")) {
     if (!caps.couponHolds) return { ...result, ok: false, coupons: "failed", code: "UNSUPPORTED_CAPABILITY" };
@@ -484,23 +618,53 @@ export async function pinHolds(runtime: HostRuntime, input: HoldOperationInput):
     if (!answer.ok) return { ...result, ok: false, coupons: "failed", code: answer.code };
     result.coupons = "ok";
   }
-  if (input.inventoryRef && isMounted(runtime, "inventory")) {
-    if (!caps.inventoryHolds) return { ...result, ok: false, inventory: "failed", code: "UNSUPPORTED_CAPABILITY" };
-    const answer = await callPlugin(runtime, "inventory", "holds/pin", {
-      body: { orderId: input.orderId, attemptId: input.attemptId, operationKey: input.operationKey, holdRef: input.inventoryRef },
-    });
-    if (!answer.ok) return { ...result, ok: false, inventory: "failed", code: answer.code };
-    result.inventory = "ok";
+
+  if (input.inventoryRef && inventoryTarget) {
+    if (inventoryTarget.kind === "engine") {
+      try {
+        const pinned = await inventoryTarget.engine.pin({
+          orderId: input.orderId,
+          attemptId: input.attemptId,
+          operationKey: input.operationKey,
+          holdRef: input.inventoryRef,
+          ...(validatedLines !== undefined ? { lines: validatedLines } : {}),
+          ...(inventoryTarget.siteId ? { siteId: inventoryTarget.siteId } : {}),
+        });
+        if (!isRecord(pinned) || typeof pinned.ok !== "boolean") return holdInventoryFailure(result, "INVENTORY_ENGINE_UNHEALTHY");
+        if (!pinned.ok) {
+          return holdInventoryFailure(
+            result,
+            sanitizeEngineCode(pinned.code, "INVENTORY_ENGINE_UNHEALTHY"),
+            typeof pinned.retryable === "boolean" ? pinned.retryable : undefined,
+          );
+        }
+        if (!isText(pinned.holdRef, 200) || pinned.holdRef !== input.inventoryRef || !isText(pinned.status, 64)) {
+          return holdInventoryFailure(result, "INVENTORY_ENGINE_UNHEALTHY");
+        }
+        result.inventory = "ok";
+      } catch {
+        return holdInventoryFailure(result, "INVENTORY_ENGINE_UNHEALTHY", true);
+      }
+    } else if (inventoryTarget.kind === "plugin") {
+      const answer = await callPlugin(runtime, "inventory", "holds/pin", {
+        body: { orderId: input.orderId, attemptId: input.attemptId, operationKey: input.operationKey, holdRef: input.inventoryRef },
+      });
+      if (!answer.ok) return { ...result, ok: false, inventory: "failed", code: answer.code };
+      result.inventory = "ok";
+    }
   }
   return result;
 }
 
 /**
  * Releases pinned holds idempotently in deterministic order (coupon then inventory), spending from the reserved
- * budget phase so release checkpoints remain reachable after work calls finish.
+ * budget phase for plugin holds so release checkpoints remain reachable after work calls finish.
  */
 export async function releaseHolds(runtime: HostRuntime, input: HoldOperationInput): Promise<HoldOperationResult> {
   const result: HoldOperationResult = { ok: true, coupons: "skipped", inventory: "skipped", code: null };
+  if (input.inventoryRef !== undefined && !isNonBlankText(input.inventoryRef)) {
+    return holdInventoryFailure(result, "BAD_REQUEST");
+  }
   const caps = readUnlockedCapabilities(runtime);
   if (input.couponRef && isMounted(runtime, "coupons")) {
     if (!caps.couponHolds) return { ...result, ok: false, coupons: "failed", code: "UNSUPPORTED_CAPABILITY" };
@@ -511,16 +675,152 @@ export async function releaseHolds(runtime: HostRuntime, input: HoldOperationInp
     if (!answer.ok) return { ...result, ok: false, coupons: "failed", code: answer.code };
     result.coupons = "ok";
   }
-  if (input.inventoryRef && isMounted(runtime, "inventory")) {
-    if (!caps.inventoryHolds) return { ...result, ok: false, inventory: "failed", code: "UNSUPPORTED_CAPABILITY" };
-    const answer = await callPlugin(runtime, "inventory", "holds/release", {
-      phase: "reserve",
-      body: { orderId: input.orderId, attemptId: input.attemptId, operationKey: input.operationKey, holdRef: input.inventoryRef },
-    });
-    if (!answer.ok) return { ...result, ok: false, inventory: "failed", code: answer.code };
-    result.inventory = "ok";
+  if (input.inventoryRef) {
+    const inventoryTarget = await resolveInventoryHoldTarget(runtime);
+    if (inventoryTarget.kind === "error") return holdInventoryFailure(result, inventoryTarget.code);
+    if (inventoryTarget.kind === "engine") {
+      try {
+        const released = await inventoryTarget.engine.release({
+          orderId: input.orderId,
+          attemptId: input.attemptId,
+          operationKey: input.operationKey,
+          holdRef: input.inventoryRef,
+          ...(inventoryTarget.siteId ? { siteId: inventoryTarget.siteId } : {}),
+        });
+        if (!isRecord(released) || typeof released.ok !== "boolean") return holdInventoryFailure(result, "INVENTORY_ENGINE_UNHEALTHY");
+        if (!released.ok) {
+          return holdInventoryFailure(
+            result,
+            sanitizeEngineCode(released.code, "INVENTORY_ENGINE_UNHEALTHY"),
+            typeof released.retryable === "boolean" ? released.retryable : undefined,
+          );
+        }
+        if (!isText(released.status, 64)) return holdInventoryFailure(result, "INVENTORY_ENGINE_UNHEALTHY");
+        result.inventory = "ok";
+      } catch {
+        return holdInventoryFailure(result, "INVENTORY_ENGINE_UNHEALTHY", true);
+      }
+    } else {
+      const answer = await callPlugin(runtime, "inventory", "holds/release", {
+        phase: "reserve",
+        body: { orderId: input.orderId, attemptId: input.attemptId, operationKey: input.operationKey, holdRef: input.inventoryRef },
+      });
+      if (!answer.ok) return { ...result, ok: false, inventory: "failed", code: answer.code };
+      result.inventory = "ok";
+    }
   }
   return result;
+}
+
+export interface ConsumeInventoryHoldInput {
+  orderId: string;
+  operationKey: string;
+  holdRef: string;
+  linkedOperationId?: string;
+  env?: unknown;
+}
+export type ConsumeInventoryHoldResult =
+  | { ok: true; status: string; code: null }
+  | {
+      ok: false;
+      code: string;
+      retryable?: boolean;
+      shopperCode: typeof SHOPPER_INVENTORY_ERROR_CODE;
+      shopperMessage: string;
+    };
+
+/** Consumes a pinned inventory hold after payment confirmation via the Store Worker `InventoryHoldEngine`. */
+export async function consumeInventoryHold(
+  runtime: HostRuntime,
+  input: ConsumeInventoryHoldInput,
+): Promise<ConsumeInventoryHoldResult> {
+  if (
+    !isRecord(input) ||
+    !isNonBlankText(input.orderId) ||
+    !isNonBlankText(input.operationKey) ||
+    !isNonBlankText(input.holdRef) ||
+    (input.linkedOperationId !== undefined && !isNonBlankText(input.linkedOperationId))
+  ) {
+    return inventoryOpFailure("BAD_REQUEST");
+  }
+  const siteId = await readOptionalSiteId(runtime);
+  const { diagnostic, engine } = await probeInventoryEngine(runtime, siteId ? { siteId } : undefined);
+  if (diagnostic.status === "unconfigured" || diagnostic.status === "unbound") return inventoryOpFailure("INVENTORY_ENGINE_UNBOUND");
+  if (diagnostic.status !== "ready" || !engine || typeof engine.consume !== "function") return inventoryOpFailure("INVENTORY_ENGINE_UNHEALTHY");
+  try {
+    const consumed = await engine.consume({
+      orderId: input.orderId,
+      operationKey: input.operationKey,
+      holdRef: input.holdRef,
+      ...(input.linkedOperationId !== undefined ? { linkedOperationId: input.linkedOperationId } : {}),
+      ...(siteId ? { siteId } : {}),
+    });
+    if (!isRecord(consumed) || typeof consumed.ok !== "boolean") return inventoryOpFailure("INVENTORY_ENGINE_UNHEALTHY");
+    if (!consumed.ok) {
+      return inventoryOpFailure(
+        sanitizeEngineCode(consumed.code, "INVENTORY_ENGINE_UNHEALTHY"),
+        typeof consumed.retryable === "boolean" ? consumed.retryable : undefined,
+      );
+    }
+    if (!isText(consumed.status, 64)) return inventoryOpFailure("INVENTORY_ENGINE_UNHEALTHY");
+    return { ok: true, status: consumed.status, code: null };
+  } catch {
+    return inventoryOpFailure("INVENTORY_ENGINE_UNHEALTHY", true);
+  }
+}
+
+export interface CheckInventoryAvailabilityInput {
+  skus: readonly string[];
+  locationId?: string;
+  env?: unknown;
+}
+export type CheckInventoryAvailabilityResult =
+  | { ok: true; items: readonly InventoryAvailabilityItem[]; code: null }
+  | {
+      ok: false;
+      code: string;
+      retryable?: boolean;
+      shopperCode: typeof SHOPPER_INVENTORY_ERROR_CODE;
+      shopperMessage: string;
+    };
+
+/** Queries tracked SKU availability via the Store Worker `InventoryHoldEngine`, failing closed when unbound or unhealthy. */
+export async function checkInventoryAvailability(
+  runtime: HostRuntime,
+  input: CheckInventoryAvailabilityInput,
+): Promise<CheckInventoryAvailabilityResult> {
+  if (
+    !isRecord(input) ||
+    !Array.isArray(input.skus) ||
+    input.skus.length === 0 ||
+    !input.skus.every((sku): sku is string => isNonBlankText(sku)) ||
+    (input.locationId !== undefined && !isNonBlankText(input.locationId))
+  ) {
+    return inventoryOpFailure("BAD_REQUEST");
+  }
+  const siteId = await readOptionalSiteId(runtime);
+  const { diagnostic, engine } = await probeInventoryEngine(runtime, siteId ? { siteId } : undefined);
+  if (diagnostic.status === "unconfigured" || diagnostic.status === "unbound") return inventoryOpFailure("INVENTORY_ENGINE_UNBOUND");
+  if (diagnostic.status !== "ready" || !engine || typeof engine.availability !== "function") return inventoryOpFailure("INVENTORY_ENGINE_UNHEALTHY");
+  try {
+    const avail = await engine.availability({
+      skus: [...input.skus],
+      ...(input.locationId !== undefined ? { locationId: input.locationId } : {}),
+      ...(siteId ? { siteId } : {}),
+    });
+    if (!isRecord(avail) || typeof avail.ok !== "boolean") return inventoryOpFailure("INVENTORY_ENGINE_UNHEALTHY");
+    if (!avail.ok) {
+      return inventoryOpFailure(
+        sanitizeEngineCode(avail.code, "INVENTORY_ENGINE_UNHEALTHY"),
+        typeof avail.retryable === "boolean" ? avail.retryable : undefined,
+      );
+    }
+    const items = validateAvailabilityItems(avail.items);
+    if (!items) return inventoryOpFailure("INVENTORY_ENGINE_UNHEALTHY");
+    return { ok: true, items, code: null };
+  } catch {
+    return inventoryOpFailure("INVENTORY_ENGINE_UNHEALTHY", true);
+  }
 }
 
 export interface CancelCheckoutInput {
@@ -531,6 +831,7 @@ export interface CancelCheckoutInput {
   op?: "begin" | "recover";
   couponRef?: string;
   inventoryRef?: string;
+  env?: unknown;
 }
 export type CancelCheckoutResult =
   | { status: "released"; orderId: string | null; attemptId: string }
@@ -599,22 +900,43 @@ export async function cancelCheckout(runtime: HostRuntime, input: CancelCheckout
 
     const caps = readUnlockedCapabilities(runtime);
     const releaseCoupon = Boolean(couponRef && isMounted(runtime, "coupons"));
-    const releaseInventory = Boolean(inventoryRef && isMounted(runtime, "inventory"));
-    if (!caps.commerceCancel || !caps.cancel ||
-        (releaseCoupon && !caps.couponHolds) ||
-        (releaseInventory && !caps.inventoryHolds)) {
+    let inventoryTarget: InventoryHoldTarget | null = null;
+    if (inventoryRef) {
+      inventoryTarget = await resolveInventoryHoldTarget(runtime);
+      if (inventoryTarget.kind === "error") {
+        return conflict(inventoryTarget.code, { attemptId, cartVersion });
+      }
+    }
+    if (!caps.commerceCancel || !caps.cancel || (releaseCoupon && !caps.couponHolds)) {
       return conflict("PAYMENT_HELD", { attemptId, cartVersion });
     }
 
-    const holds: Array<{ plugin: "coupons" | "inventory"; checkpoint: "coupon" | "stock"; holdRef: string }> = [];
+    type CancelHoldStep =
+      | { kind: "plugin"; plugin: "coupons" | "inventory"; checkpoint: "coupon" | "stock"; holdRef: string; bridgeSlots: 2 }
+      | { kind: "engine"; engine: InventoryHoldEngine; siteId?: string; checkpoint: "stock"; holdRef: string; bridgeSlots: 1 };
+
+    const holds: CancelHoldStep[] = [];
     if (releaseCoupon && couponRef) {
-      holds.push({ plugin: "coupons", checkpoint: "coupon", holdRef: couponRef });
+      holds.push({ kind: "plugin", plugin: "coupons", checkpoint: "coupon", holdRef: couponRef, bridgeSlots: 2 });
     }
-    if (releaseInventory && inventoryRef) {
-      holds.push({ plugin: "inventory", checkpoint: "stock", holdRef: inventoryRef });
+    if (inventoryRef && inventoryTarget) {
+      if (inventoryTarget.kind === "engine") {
+        holds.push({
+          kind: "engine",
+          engine: inventoryTarget.engine,
+          ...(inventoryTarget.siteId ? { siteId: inventoryTarget.siteId } : {}),
+          checkpoint: "stock",
+          holdRef: inventoryRef,
+          bridgeSlots: 1,
+        });
+      } else if (inventoryTarget.kind === "plugin") {
+        holds.push({ kind: "plugin", plugin: "inventory", checkpoint: "stock", holdRef: inventoryRef, bridgeSlots: 2 });
+      }
     }
 
-    const requiredInitialSlots = op === "recover" ? 3 + (holds.length > 0 ? 2 : 0) : 3 + 2 * holds.length;
+    const requiredInitialSlots = op === "recover"
+      ? 3 + (holds.length > 0 ? holds[0]!.bridgeSlots : 0)
+      : 3 + holds.reduce((sum, step) => sum + step.bridgeSlots, 0);
     const cancelLease = tryLeaseWork(runtime, requiredInitialSlots);
     if (!cancelLease) {
       return conflict("PROVIDER_UNAVAILABLE", { attemptId, cartVersion });
@@ -794,28 +1116,47 @@ export async function cancelCheckout(runtime: HostRuntime, input: CancelCheckout
             return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
           }
           const hold = holds[i]!;
-          const pairLease: WorkLease | null = i === 0 || op !== "recover" ? cancelLease : tryLeaseWork(runtime, 2);
+          const pairLease: WorkLease | null = i === 0 || op !== "recover" ? cancelLease : tryLeaseWork(runtime, hold.bridgeSlots);
           if (!pairLease) {
             return conflict("PROVIDER_UNAVAILABLE", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
           }
           try {
-            pairLease.draw(1);
-            const rel = await callPlugin(runtime, hold.plugin, "holds/release", {
-              phase: "work",
-              body: {
-                orderId: cancelState.orderId,
-                attemptId: cancelState.attemptId,
-                operationKey: idempotencyKey,
-                holdRef: hold.holdRef,
-              },
-            });
-            if (!rel.ok) {
-              const code = isCheckoutErrorCode(rel.code) ? rel.code : "PROVIDER_UNAVAILABLE";
-              return conflict(code, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
-            }
-            if (!isRecord(rel.data) || rel.data.ok !== true) {
-              const errCode = isRecord(rel.data) && isCheckoutErrorCode(rel.data.code) ? rel.data.code : "PROVIDER_UNAVAILABLE";
-              return conflict(errCode, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+            if (hold.kind === "plugin") {
+              pairLease.draw(1);
+              const rel = await callPlugin(runtime, hold.plugin, "holds/release", {
+                phase: "work",
+                body: {
+                  orderId: cancelState.orderId,
+                  attemptId: cancelState.attemptId,
+                  operationKey: idempotencyKey,
+                  holdRef: hold.holdRef,
+                },
+              });
+              if (!rel.ok) {
+                const code = isCheckoutErrorCode(rel.code) ? rel.code : "PROVIDER_UNAVAILABLE";
+                return conflict(code, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+              }
+              if (!isRecord(rel.data) || rel.data.ok !== true) {
+                const errCode = isRecord(rel.data) && isCheckoutErrorCode(rel.data.code) ? rel.data.code : "PROVIDER_UNAVAILABLE";
+                return conflict(errCode, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+              }
+            } else {
+              let rel: unknown;
+              try {
+                rel = await hold.engine.release({
+                  orderId: cancelState.orderId,
+                  attemptId: cancelState.attemptId,
+                  operationKey: idempotencyKey,
+                  holdRef: hold.holdRef,
+                  ...(hold.siteId ? { siteId: hold.siteId } : {}),
+                });
+              } catch {
+                return conflict("INVENTORY_ENGINE_UNHEALTHY", { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+              }
+              if (!isRecord(rel) || rel.ok !== true || !isText(rel.status, 64)) {
+                const errCode = isRecord(rel) && isCheckoutErrorCode(rel.code) ? rel.code : "INVENTORY_ENGINE_UNHEALTHY";
+                return conflict(errCode, { attemptId: cancelState.attemptId, cartVersion: cancelState.cartVersion });
+              }
             }
 
             pairLease.draw(1);
@@ -867,6 +1208,7 @@ export interface SubmitPaymentInput {
   idempotencyKey: string;
   displayedTotal: string;
   opaqueData: { dataDescriptor: AcceptUiDescriptor; dataValue: string };
+  env?: unknown;
 }
 export type SubmitPaymentResult =
   | { status: "declined"; orderId: string | null; attemptId: string; code: "CARD_DECLINED"; message: string }

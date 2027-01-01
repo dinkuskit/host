@@ -4,13 +4,14 @@ import {
   BRIDGE_BUDGET, CAPABILITY_ROUTES, isRecord, PLUGIN_IDS, READ_ROUTES, STORE_ROUTES,
   type AllowedPlugin, type AllowedRoute, type CapabilityPlugin, type StorePlugin,
 } from "./contract.ts";
+import type { InventoryContext } from "./inventory-engine.ts";
 
 type EmDashRuntime = Parameters<Parameters<typeof withEmDashRuntime>[0]>[0];
-/** The part of EmDash's runtime the host uses. */
+/** The part of EmDash's runtime the host uses, with optional Store Worker inventory hold engine wiring. */
 export type HostRuntime = Pick<
   EmDashRuntime,
   "db" | "config" | "getPluginRouteMeta" | "handlePluginApiRoute" | "configuredPlugins" | "sandboxedPlugins" | "sandboxedPluginEntries"
->;
+> & InventoryContext;
 export type RunWithRuntime = <T>(run: (runtime: HostRuntime) => T | Promise<T>) => Promise<T>;
 
 /** A plugin's answer, or the code of its refusal. A plugin's own words are dropped: they can quote what it was sent. */
@@ -31,6 +32,7 @@ const KNOWN_CODES = new Set([
   "ATTEMPT_MISMATCH", "CHECKOUT_FROZEN", "CANCEL_IN_PROGRESS", "PAYMENT_IN_FLIGHT", "PAYMENT_HELD",
   "ALREADY_PAID", "COUPON_WINDOW_TOO_SHORT", "PROVIDER_UNAVAILABLE",
   "HOLD_PIN_FAILED", "HOLD_RELEASE_FAILED", "SUBMIT_IN_FLIGHT", "SUBMIT_HELD", "CARD_DECLINED",
+  "INVENTORY_ENGINE_UNBOUND", "INVENTORY_ENGINE_UNHEALTHY",
   "UNSUPPORTED_CAPABILITY", "BRIDGE_BUDGET_EXCEEDED", "BRIDGE_BUDGET_WORK_EXCEEDED",
   // EmDash, before the plugin runs
   "NOT_FOUND", "STORAGE_INDEXES_NOT_READY", "INVALID_PLUGIN_REQUEST",

@@ -2,6 +2,13 @@ import { OptionsRepository } from "emdash";
 import { getPublicOrigin } from "emdash/api/route-utils";
 import { callPlugin, hasDoors, isMounted, type HostRuntime } from "./call.ts";
 import { CAPABILITY_ROUTES, HOST_CONTRACT, isRecord, isText, PROVIDER_KEYS_SETTING, STORE_ROUTES, type HostBinding, type PaymentAccount } from "./contract.ts";
+import {
+  isInventoryEngineConfigured,
+  OPERATOR_INVENTORY_UNBOUND_MESSAGE,
+  OPERATOR_INVENTORY_UNHEALTHY_MESSAGE,
+  probeInventoryEngine,
+  type InventoryEngineDiagnostic,
+} from "./inventory-engine.ts";
 import { secretSetting, syncHostProofKey } from "./proof-key.ts";
 import { checkCourierSenders } from "./senders.ts";
 
@@ -22,7 +29,8 @@ export type HostWarning = "timer_stale" | "senders_invalid";
 export type HostCode =
   | "COMMERCE_MISSING" | "PAYMENTS_MISSING" | "ENCRYPTION_KEY_MISSING" | "PAYMENTS_NOT_CONNECTED" | "PAYMENTS_KEYS_UNREADABLE"
   | "PAYMENTS_ACCOUNT_NOT_READY" | "LIVE_PAYMENTS_DISALLOWED" | "SITE_URL_MISSING" | "SITE_URL_NOT_HTTPS"
-  | "PAYMENTS_INCOMPATIBLE" | "COMMERCE_INCOMPATIBLE" | "PROOF_KEY_MISMATCH" | "HOST_CHECK_FAILED";
+  | "PAYMENTS_INCOMPATIBLE" | "COMMERCE_INCOMPATIBLE" | "PROOF_KEY_MISMATCH" | "HOST_CHECK_FAILED"
+  | "INVENTORY_ENGINE_UNBOUND" | "INVENTORY_ENGINE_UNHEALTHY";
 
 export interface HostBanner {
   level: "error" | "warning";
@@ -35,6 +43,8 @@ export interface HostReadiness {
   /** Whether a new checkout may start. Settling payments never waits for this. */
   checkoutOpen: boolean;
   code: HostCode | null;
+  /** Present when the store configures or requires a Store Worker inventory hold engine (Alternative 2). */
+  inventory?: InventoryEngineDiagnostic;
 }
 export interface HostHealth extends HostReadiness {
   warnings: HostWarning[];
@@ -55,11 +65,22 @@ const MESSAGES: Record<HostBanner["code"], string> = {
   COMMERCE_INCOMPATIBLE: "Checkout is closed: this version of DinkusKit Commerce doesn't work with the store's code. Update both to matching versions. Payments already taken are still recorded.",
   PROOF_KEY_MISMATCH: "Checkout is closed: Commerce and Payments don't hold the same proof key. Deploy the store again. Payments already taken go to payment review.",
   HOST_CHECK_FAILED: "Checkout is closed: the store could not check its payment setup. It tries again every minute.",
+  INVENTORY_ENGINE_UNBOUND: OPERATOR_INVENTORY_UNBOUND_MESSAGE,
+  INVENTORY_ENGINE_UNHEALTHY: OPERATOR_INVENTORY_UNHEALTHY_MESSAGE,
   TIMER_STALE: "The store's one-minute timer isn't running, so late payments, shipping labels and order emails wait. On Cloudflare, check the Worker's cron trigger. In local development nothing runs the timer by itself, so this is expected there.",
   SENDERS_INVALID: "Order news has no matching sender, so some order emails may not go out. Update the store's code.",
 };
 
-const closed = (state: Exclude<HostState, "compatible">, code: HostCode): HostReadiness => ({ state, checkoutOpen: false, code });
+const closed = (
+  state: Exclude<HostState, "compatible">,
+  code: HostCode,
+  inventory?: InventoryEngineDiagnostic,
+): HostReadiness => ({
+  state,
+  checkoutOpen: false,
+  code,
+  ...(inventory && inventory.status !== "unconfigured" ? { inventory } : {}),
+});
 
 type SavedAccount = { state: "none" | "unreadable" } | { state: "saved"; ready: boolean; account: PaymentAccount; revision: string | null };
 
@@ -117,6 +138,16 @@ async function askPayments(runtime: HostRuntime, revision: string | null): Promi
   }
 }
 
+/** Reads the persisted store id without writing; returns undefined when unavailable (for optional engine scoping). */
+export async function readOptionalSiteId(runtime: Partial<Pick<HostRuntime, "db">>): Promise<string | undefined> {
+  try {
+    const saved = await new OptionsRepository(runtime.db as HostRuntime["db"]).get<unknown>(STORE_ID_OPTION);
+    return isText(saved, 200) ? saved : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The store's own name in payment records, made once. EmDash has no public site id, and an address can change. */
 export async function storeId(runtime: Pick<HostRuntime, "db">): Promise<string> {
   const options = new OptionsRepository(runtime.db);
@@ -166,9 +197,13 @@ export async function ensureHostReady(runtime: HostRuntime, options?: { required
     if (saved.account.provider === "authorize_net" && !origin.startsWith("https:")) return closed("missing", "SITE_URL_NOT_HTTPS");
     const refusal = await askPayments(runtime, saved.revision);
     if (refusal) return refusal;
-    const binding: HostBinding = { ...saved.account, storeId: await storeId(runtime) };
+    const store = await storeId(runtime);
+    const { diagnostic: inv } = await probeInventoryEngine(runtime, { siteId: store });
+    if (inv.status === "unbound") return closed("missing", "INVENTORY_ENGINE_UNBOUND", inv);
+    if (inv.status === "unhealthy") return closed("incompatible", "INVENTORY_ENGINE_UNHEALTHY", inv);
+    const binding: HostBinding = { ...saved.account, storeId: store };
     const commerceCaps = hasDoors(runtime, "commerce", CAPABILITY_ROUTES.commerce)
-      ? readCommerceCapabilities(runtime)
+      ? mapCommerceCapabilities(assembleUnlockedCapabilities(runtime, inv))
       : undefined;
     let answer = await callPlugin(runtime, "commerce", "checkout/host", {
       body: commerceCaps ? { contract: HOST_CONTRACT, ...binding, capabilities: commerceCaps } : { contract: HOST_CONTRACT, ...binding },
@@ -177,10 +212,15 @@ export async function ensureHostReady(runtime: HostRuntime, options?: { required
       answer = await callPlugin(runtime, "commerce", "checkout/host", { body: { contract: HOST_CONTRACT, ...binding } });
     }
     if (!answer.ok || !isRecord(answer.data) || answer.data.contract !== HOST_CONTRACT || answer.data.ready !== true) {
-      return closed("incompatible", "COMMERCE_INCOMPATIBLE");
+      return closed("incompatible", "COMMERCE_INCOMPATIBLE", inv);
     }
-    if (answer.data.kid !== key.kid) return closed("kid_mismatch", "PROOF_KEY_MISMATCH");
-    return { state: "compatible", checkoutOpen: true, code: null };
+    if (answer.data.kid !== key.kid) return closed("kid_mismatch", "PROOF_KEY_MISMATCH", inv);
+    return {
+      state: "compatible",
+      checkoutOpen: true,
+      code: null,
+      ...(inv.status !== "unconfigured" ? { inventory: inv } : {}),
+    };
   } catch {
     return closed("incompatible", "HOST_CHECK_FAILED");
   }
@@ -215,14 +255,14 @@ export interface UnlockedCapabilities {
   couponHolds: boolean;
   inventoryHolds: boolean;
   missing: string[];
+  /** Present when a Store Worker inventory hold engine is configured or required. */
+  inventory?: InventoryEngineDiagnostic;
 }
 
-/**
- * Probes optional capability doors without changing `ensureHostReady`, keeping mixed-version stores safe:
- * missing `commerce` cancel, `payments` cancel/submit doors, or hold doors on a mounted `coupons`/`inventory` plugin
- * freeze supersede (`active: false`) while allowing legacy drains to continue.
- */
-export function readUnlockedCapabilities(runtime: Pick<HostRuntime, "getPluginRouteMeta">): UnlockedCapabilities {
+function assembleUnlockedCapabilities(
+  runtime: Pick<HostRuntime, "getPluginRouteMeta">,
+  inventoryDiagnostic?: InventoryEngineDiagnostic,
+): UnlockedCapabilities {
   const missing: string[] = [];
   const commerceCancel = hasDoors(runtime, "commerce", CAPABILITY_ROUTES.commerce);
   if (!commerceCancel) missing.push("commerce:checkout/cancel");
@@ -235,9 +275,17 @@ export function readUnlockedCapabilities(runtime: Pick<HostRuntime, "getPluginRo
   const couponHolds = !couponsMounted || hasDoors(runtime, "coupons", CAPABILITY_ROUTES.coupons);
   if (couponsMounted && !couponHolds) missing.push("coupons:holds/pin+release");
 
-  const inventoryMounted = isMounted(runtime, "inventory");
-  const inventoryHolds = !inventoryMounted || hasDoors(runtime, "inventory", CAPABILITY_ROUTES.inventory);
-  if (inventoryMounted && !inventoryHolds) missing.push("inventory:holds/pin+release");
+  let inventoryHolds: boolean;
+  if (inventoryDiagnostic && inventoryDiagnostic.status !== "unconfigured") {
+    inventoryHolds = inventoryDiagnostic.status === "ready";
+    if (!inventoryHolds) {
+      missing.push(`inventory:${inventoryDiagnostic.code ?? "INVENTORY_ENGINE_UNHEALTHY"}`);
+    }
+  } else {
+    const inventoryMounted = isMounted(runtime, "inventory");
+    inventoryHolds = !inventoryMounted || hasDoors(runtime, "inventory", CAPABILITY_ROUTES.inventory);
+    if (inventoryMounted && !inventoryHolds) missing.push("inventory:holds/pin+release");
+  }
 
   return Object.freeze({
     active: missing.length === 0,
@@ -247,12 +295,11 @@ export function readUnlockedCapabilities(runtime: Pick<HostRuntime, "getPluginRo
     couponHolds,
     inventoryHolds,
     missing: Object.freeze(missing) as unknown as string[],
+    ...(inventoryDiagnostic && inventoryDiagnostic.status !== "unconfigured" ? { inventory: inventoryDiagnostic } : {}),
   });
 }
 
-/** Maps host capability attestation to Commerce's `checkout/host` capability payload. */
-export function readCommerceCapabilities(runtime: Pick<HostRuntime, "getPluginRouteMeta">): CommerceCapabilities {
-  const caps = readUnlockedCapabilities(runtime);
+function mapCommerceCapabilities(caps: UnlockedCapabilities): CommerceCapabilities {
   return {
     paymentsCancel: caps.cancel,
     pinnedHolds: caps.couponHolds && caps.inventoryHolds,
@@ -261,18 +308,73 @@ export function readCommerceCapabilities(runtime: Pick<HostRuntime, "getPluginRo
   };
 }
 
+/**
+ * Probes optional capability doors synchronously from plugin route metadata without changing `ensureHostReady`,
+ * keeping mixed-version stores safe. Use `probeUnlockedCapabilities` when a Store Worker `inventoryEngine` is wired.
+ */
+export function readUnlockedCapabilities(runtime: Pick<HostRuntime, "getPluginRouteMeta">): UnlockedCapabilities {
+  return assembleUnlockedCapabilities(runtime);
+}
+
+/** Probes plugin capability doors and any configured Store Worker `inventoryEngine` asynchronously. */
+export async function probeUnlockedCapabilities(
+  runtime: Pick<HostRuntime, "getPluginRouteMeta" | "inventoryEngine" | "resolveInventoryEngine" | "requireInventoryEngine" | "env"> & Partial<Pick<HostRuntime, "db">>,
+): Promise<UnlockedCapabilities> {
+  const siteId = isInventoryEngineConfigured(runtime) ? await readOptionalSiteId(runtime) : undefined;
+  const { diagnostic } = await probeInventoryEngine(runtime, siteId ? { siteId } : undefined);
+  return assembleUnlockedCapabilities(runtime, diagnostic);
+}
+
+/** Maps synchronous plugin route metadata to Commerce's `checkout/host` capability payload. */
+export function readCommerceCapabilities(runtime: Pick<HostRuntime, "getPluginRouteMeta">): CommerceCapabilities {
+  return mapCommerceCapabilities(readUnlockedCapabilities(runtime));
+}
+
+/** Probes plugin doors and any configured Store Worker `inventoryEngine`, returning Commerce's `checkout/host` capability payload. */
+export async function probeCommerceCapabilities(
+  runtime: Pick<HostRuntime, "getPluginRouteMeta" | "inventoryEngine" | "resolveInventoryEngine" | "requireInventoryEngine" | "env"> & Partial<Pick<HostRuntime, "db">>,
+): Promise<CommerceCapabilities> {
+  return mapCommerceCapabilities(await probeUnlockedCapabilities(runtime));
+}
+
 /** Everything the owner should know, for the admin. */
 export async function readHostHealth(runtime: HostRuntime, now = Date.now()): Promise<HostHealth> {
   const readiness = await ensureHostReady(runtime);
+  let inventory = readiness.inventory;
+  if (!inventory && isInventoryEngineConfigured(runtime)) {
+    const siteId = await readOptionalSiteId(runtime);
+    const probed = await probeInventoryEngine(runtime, siteId ? { siteId } : undefined);
+    if (probed.diagnostic.status !== "unconfigured") inventory = probed.diagnostic;
+  }
   const warnings: HostWarning[] = [];
   const last = await new OptionsRepository(runtime.db).get<unknown>(LAST_RUN_OPTION).then((at) => Date.parse(String(at)), () => Number.NaN);
   if (!(now - last < STALE_AFTER_MS)) warnings.push("timer_stale");
   // Without Commerce nothing sends order news, and COMMERCE_MISSING already says so.
   if (readiness.code !== "COMMERCE_MISSING" && await checkCourierSenders(runtime).then((problems) => problems.length > 0, () => true)) warnings.push("senders_invalid");
+  const errorBanners: HostBanner[] = [];
+  if (readiness.code) {
+    const useInventoryMessage =
+      (readiness.code === "INVENTORY_ENGINE_UNBOUND" || readiness.code === "INVENTORY_ENGINE_UNHEALTHY") &&
+      inventory?.operatorMessage;
+    errorBanners.push(
+      useInventoryMessage
+        ? { level: "error", code: readiness.code, message: useInventoryMessage }
+        : banner("error", readiness.code),
+    );
+  }
+  if (inventory?.code && inventory.code !== readiness.code) {
+    errorBanners.push({
+      level: "error",
+      code: inventory.code,
+      message: inventory.operatorMessage ?? MESSAGES[inventory.code],
+    });
+  }
   return {
-    ...readiness, warnings,
+    ...readiness,
+    ...(inventory ? { inventory } : {}),
+    warnings,
     banners: [
-      ...(readiness.code ? [banner("error", readiness.code)] : []),
+      ...errorBanners,
       ...warnings.map((warning) => banner("warning", warning === "timer_stale" ? "TIMER_STALE" : "SENDERS_INVALID")),
     ],
   };

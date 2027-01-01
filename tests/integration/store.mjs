@@ -133,13 +133,13 @@ export const CONTACT = { email: "private-shopper@example.test", phone: "+1555000
  * Opens a store with these plugins. The first one in the process is the site the real `withEmDashRuntime` finds. EmDash
  * keeps one plugin sandbox per process, so a second store here can have none of its own while the first is open.
  * `dir` opens the database a closed store left there.
- * @param {{ mounted?: string[], plugins?: import("emdash").ResolvedPlugin[], dir?: string, origin?: string }} [options]
+ * @param {{ mounted?: string[], plugins?: import("emdash").ResolvedPlugin[], extraSandboxed?: unknown[], dir?: string, origin?: string }} [options]
  */
-export async function openStore({ mounted = ["commerce", "payments", "ship"], plugins = [], dir = mkdtempSync(join(tmpdir(), "dinkus-host-")), origin = ORIGIN } = {}) {
+export async function openStore({ mounted = ["commerce", "payments", "ship"], plugins = [], extraSandboxed = [], dir = mkdtempSync(join(tmpdir(), "dinkus-host-")), origin = ORIGIN } = {}) {
   const url = `file:${join(dir, "store.db")}`;
   const config = { siteUrl: origin, database: { entrypoint: `host-${randomBytes(4).toString("hex")}`, type: "sqlite", config: { url } } };
   const parts = {
-    config, plugins, sandboxed: mounted.map(entry), createDialect: () => createDialect({ url }), createSandboxRunner: (options) => new WorkerdSandboxRunner(options),
+    config, plugins, sandboxed: [...mounted.map(entry), ...extraSandboxed], createDialect: () => createDialect({ url }), createSandboxRunner: (options) => new WorkerdSandboxRunner(options),
   };
   let runtime, run;
   if (!site.opened) {

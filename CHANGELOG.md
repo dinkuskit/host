@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Inventory holds (Alternative 2).** Added the decoupled `InventoryHoldEngine` port, optional `inventoryEngine` /
+  `resolveInventoryEngine` / `requireInventoryEngine` options on `createStoreHost` and `HostRuntime`, direct
+  `pinHolds` / `releaseHolds` / `cancelCheckout` / `consumeInventoryHold` / `checkInventoryAvailability` dispatch, and
+  fail-closed `INVENTORY_ENGINE_UNBOUND` / `INVENTORY_ENGINE_UNHEALTHY` operator diagnostics with non-sensitive
+  `inventory_unavailable` shopper errors.
 - **Health.** A store without Commerce is told `COMMERCE_MISSING` alone, without `senders_invalid` beside it, and the
   courier no longer logs `SENDER_NOT_MOUNTED` for it every minute. A mounted Commerce that sends no news is still
   reported. The `TIMER_STALE` message covers local development too.
